@@ -1,0 +1,145 @@
+package com.sakura.aitranslator.core
+
+object Prompts {
+    private val DISQUALIFY_PUNCT = setOf(
+        '.', ',', '!', '?', ';', ':', '"', '(', ')', '[', ']', '{', '}', '。', '，', '！', '？'
+    )
+
+    fun isDictionaryQuery(text: String, sourceLang: String, targetLang: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.contains('\n') || trimmed.length > 42) {
+            return false
+        }
+        if (targetLang == sourceLang) return false
+        if (trimmed.contains("://") || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('=')) {
+            return false
+        }
+        if (trimmed.any { it in DISQUALIFY_PUNCT }) {
+            return false
+        }
+        val words = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > 3) return false
+        val hasAsciiAlpha = trimmed.any { it in 'a'..'z' || it in 'A'..'Z' }
+        val allWordLike = words.all { word ->
+            word.all { ch ->
+                ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '-' || ch == '\''
+            }
+        }
+        return hasAsciiAlpha && allWordLike
+    }
+
+    fun buildDictionaryPrompt(
+        sourceLang: String,
+        targetLang: String,
+        supplementary: String,
+        glossary: Map<String, String>?,
+    ): String {
+        val source = Languages.languageNameForPrompt(sourceLang)
+        val target = Languages.languageNameForPrompt(targetLang)
+        val sourceClause = if (sourceLang == "auto") {
+            "Auto-detect the source language of the word/phrase."
+        } else {
+            "The source language is $source."
+        }
+
+        val sb = StringBuilder(
+            "You are a concise, authoritative bilingual dictionary assistant. " +
+                "$sourceClause Explain the user's word or short phrase in $target. " +
+                "Format the answer cleanly in plain text with:\n" +
+                "1. Headword & IPA pronunciation (e.g. /.../)\n" +
+                "2. Part(s) of speech & concise definitions\n" +
+                "3. 1-2 natural example sentences with $target translations\n" +
+                "4. Common collocations or usage notes (if helpful, keep brief).\n" +
+                "Output only the final dictionary entry wrapped in <final_translation> and </final_translation> tags. " +
+                "Keep any reasoning outside those tags."
+        )
+
+        val extra = supplementary.trim()
+        if (extra.isNotEmpty()) {
+            sb.append("\n\nAdditional instructions from the user:\n").append(extra)
+        }
+        if (!glossary.isNullOrEmpty()) {
+            val pairs = glossary.entries.take(ConfigConstants.GLOSSARY_MAX)
+                .joinToString("; ") { (k, v) -> "$k → $v" }
+            sb.append("\n\nGlossary — honor these fixed translations:\n").append(pairs)
+        }
+        return sb.toString()
+    }
+
+    fun buildSystemPrompt(
+        sourceLang: String,
+        targetLang: String,
+        supplementary: String,
+        vision: Boolean,
+        glossary: Map<String, String>?,
+    ): String {
+        val source = Languages.languageNameForPrompt(sourceLang)
+        val target = Languages.languageNameForPrompt(targetLang)
+        val swapClause = directionSwapClause(sourceLang, source, target)
+
+        val sb = StringBuilder(
+            if (vision) {
+                val srcPart = if (sourceLang != "auto") {
+                    " (expected source language: $source)"
+                } else {
+                    ", auto-detect the source language"
+                }
+                "You are a professional translator with vision capabilities. " +
+                    "Read all readable text in the provided image$srcPart, then translate it into $target. " +
+                    "$swapClause " +
+                    "Output only the final translation text, never your reasoning, " +
+                    "analysis, or thinking process. " +
+                    "Wrap the final translation in <final_translation> and " +
+                    "</final_translation> tags. Only the text between these tags is " +
+                    "delivered to the user; keep any reasoning outside them. " +
+                    "Preserve structure, line breaks, numbers, code, URLs, and proper nouns when appropriate. " +
+                    "Do not add explanations, notes, quotes, or labels."
+            } else {
+                val sourceClause = if (sourceLang == "auto") {
+                    "Auto-detect the source language of the input."
+                } else {
+                    "The source language is $source."
+                }
+                "You are a professional translator. " +
+                    "$sourceClause Translate the user's text into $target. " +
+                    "$swapClause " +
+                    "Output only the final translation text, never your reasoning, " +
+                    "analysis, or thinking process. " +
+                    "Wrap the final translation in <final_translation> and " +
+                    "</final_translation> tags. Only the text between these tags is " +
+                    "delivered to the user; keep any reasoning outside them. " +
+                    "Preserve meaning, tone, formatting, code blocks, URLs, and placeholders. " +
+                    "Do not add explanations, notes, quotes, or labels."
+            }
+        )
+
+        val extra = supplementary.trim()
+        if (extra.isNotEmpty()) {
+            sb.append("\n\nAdditional instructions from the user:\n").append(extra)
+        }
+        if (!glossary.isNullOrEmpty()) {
+            val pairs = glossary.entries.take(ConfigConstants.GLOSSARY_MAX)
+                .joinToString("; ") { (k, v) -> "$k → $v" }
+            sb.append(
+                "\n\nGlossary — always render these terms exactly as given " +
+                    "(never translate them differently):\n"
+            ).append(pairs)
+        }
+        return sb.toString()
+    }
+
+    private fun directionSwapClause(sourceLang: String, source: String, target: String): String {
+        val reverseTo = if (sourceLang == "auto") {
+            "the most likely intended language " +
+                "(English if the text is Chinese; Simplified Chinese if the text is English; " +
+                "otherwise a natural counterpart of $target)"
+        } else {
+            source
+        }
+        return "If the input is already written in $target, automatically reverse " +
+            "the direction and translate it into $reverseTo instead. " +
+            "If the input contains no translatable natural language (only code, " +
+            "shell commands, file paths, numbers, or identifiers), return it " +
+            "unchanged without commentary."
+    }
+}

@@ -1,0 +1,47 @@
+package com.sakura.aitranslator.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PromptsAndPresetsTest {
+    @Test
+    fun dictionaryHeuristicMatchesShortWordsOnly() {
+        assertTrue(Prompts.isDictionaryQuery("ephemeral", "auto", "zh"))
+        assertTrue(Prompts.isDictionaryQuery("take off", "en", "zh"))
+        assertTrue(Prompts.isDictionaryQuery("state-of-the-art", "auto", "zh"))
+        assertFalse(Prompts.isDictionaryQuery("Hello, world!", "auto", "zh"))
+        assertFalse(Prompts.isDictionaryQuery("This is a complete sentence.", "auto", "zh"))
+        assertFalse(Prompts.isDictionaryQuery("https://example.com", "auto", "zh"))
+        assertFalse(Prompts.isDictionaryQuery("你好世界", "auto", "en"))
+    }
+
+    @Test
+    fun systemPromptIncludesTagsAndGlossary() {
+        val glossary = linkedMapOf("Rust" to "Rust")
+        val prompt = Prompts.buildSystemPrompt("auto", "zh", "保持简洁", vision = false, glossary = glossary)
+        assertTrue(prompt.contains("<final_translation>"))
+        assertTrue(prompt.contains("Simplified Chinese"))
+        assertTrue(prompt.contains("保持简洁"))
+        assertTrue(prompt.contains("Rust → Rust"))
+    }
+
+    @Test
+    fun glossaryParseAndFormat() {
+        val input = "API -> 接口\nToken = 令牌\nPrompt → 提示词\nCLI\t命令行\ninvalid line\n"
+        val g = Presets.parseGlossary(input)
+        assertEquals(4, g.size)
+        assertEquals("接口", g["API"])
+        assertEquals("令牌", g["Token"])
+        assertEquals("提示词", g["Prompt"])
+        assertEquals("命令行", g["CLI"])
+        assertTrue(Presets.formatGlossary(g).contains("API = 接口"))
+    }
+
+    @Test
+    fun unknownSceneFallsBackToGeneral() {
+        val s = Presets.getScene("nonexistent", emptyList())
+        assertEquals("general", s.id)
+    }
+}

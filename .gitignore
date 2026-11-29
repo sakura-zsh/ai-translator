@@ -11,3 +11,8 @@ packaging/linux/*.pkg.tar.*
 packaging/linux/*.tar.gz
 packaging/windows/dist/
 packaging/windows/build/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/.idea/
