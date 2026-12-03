@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -41,6 +42,21 @@ sealed class LlmException(message: String, val statusCode: Int? = null) : Except
 data class ChatOutput(
     val text: String,
     val warnings: List<String> = emptyList(),
+)
+
+data class QwenMtOptions(
+    val sourceLang: String = "auto",
+    val targetLang: String = "Chinese",
+    val domains: String? = null,
+    val terms: List<Pair<String, String>> = emptyList(),
+)
+
+private data class CompatRetryState(
+    var strippedEffort: Boolean = false,
+    var foldedSystem: Boolean = false,
+    var switchedToStream: Boolean = false,
+    var strippedTemperature: Boolean = false,
+    var adjustedMaxTokens: Boolean = false,
 )
 
 object LlmParsing {
@@ -376,6 +392,8 @@ class LlmClient(private val profile: LlmProfile) {
         return base
     }
 
+    fun chatCompletionsEndpoint(): String = "${apiBase()}/chat/completions"
+
     fun endpoint(): String {
         val base = apiBase()
         return if (profile.apiProtocol == "responses") {
@@ -386,6 +404,98 @@ class LlmClient(private val profile: LlmProfile) {
     }
 
     fun modelsEndpoint(): String = "${apiBase()}/models"
+
+    private fun buildQwenMtBody(
+        text: String,
+        model: String,
+        opts: QwenMtOptions,
+        stream: Boolean,
+    ): MutableMap<String, JsonElement> {
+        val transOpts = buildJsonObject {
+            put("source_lang", opts.sourceLang.trim().ifEmpty { "auto" })
+            put("target_lang", opts.targetLang.trim().ifEmpty { "Chinese" })
+            val cleanDomains = opts.domains?.trim().orEmpty()
+            if (cleanDomains.isNotEmpty()) {
+                put("domains", cleanDomains)
+            }
+            val validTerms = opts.terms.filter { (s, t) -> s.trim().isNotEmpty() && t.trim().isNotEmpty() }
+            if (validTerms.isNotEmpty()) {
+                put("terms", buildJsonArray {
+                    for ((s, t) in validTerms) {
+                        add(buildJsonObject {
+                            put("source", s.trim())
+                            put("target", t.trim())
+                        })
+                    }
+                })
+            }
+        }
+        val msg = buildJsonObject {
+            put("role", "user")
+            put("content", text)
+        }
+        return linkedMapOf(
+            "model" to JsonPrimitive(model),
+            "messages" to JsonArray(listOf(msg)),
+            "stream" to JsonPrimitive(stream),
+            "translation_options" to transOpts,
+        )
+    }
+
+    suspend fun translateQwenMt(
+        text: String,
+        opts: QwenMtOptions,
+        modelOverride: String? = null,
+    ): ChatOutput {
+        val modelName = modelOverride ?: resolveModel(profile, false)
+        val url = chatCompletionsEndpoint()
+        val body = buildQwenMtBody(text, modelName, opts, stream = false)
+        return try {
+            ChatOutput(text = sendRequestTo(url, body))
+        } catch (e: LlmException.Api) {
+            val lower = (e.message ?: "").lowercase()
+            val is400or422 = e.statusCode == 400 || e.statusCode == 422
+            if (is400or422 && lower.contains("domain") && stripQwenMtDomains(body)) {
+                return ChatOutput(
+                    text = sendRequestTo(url, body),
+                    warnings = listOf("当前 Qwen-MT 模型不支持 domains 提示，已忽略提示重试"),
+                )
+            }
+            if (is400or422 && (lower.contains("only support stream") || lower.contains("stream mode"))) {
+                body["stream"] = JsonPrimitive(true)
+                return ChatOutput(
+                    text = sendStreamRequestTo(url, body, allowCumulativeSse = true) {},
+                )
+            }
+            throw e
+        }
+    }
+
+    suspend fun translateQwenMtStream(
+        text: String,
+        opts: QwenMtOptions,
+        modelOverride: String? = null,
+        onDelta: (String) -> Unit,
+        onReset: () -> Unit,
+    ): ChatOutput {
+        val modelName = modelOverride ?: resolveModel(profile, false)
+        val url = chatCompletionsEndpoint()
+        val body = buildQwenMtBody(text, modelName, opts, stream = true)
+        return try {
+            ChatOutput(text = sendStreamRequestTo(url, body, allowCumulativeSse = true, onDelta))
+        } catch (e: LlmException.Api) {
+            val lower = (e.message ?: "").lowercase()
+            val is400or422 = e.statusCode == 400 || e.statusCode == 422
+            if (is400or422 && lower.contains("domain") && stripQwenMtDomains(body)) {
+                onReset()
+                return ChatOutput(
+                    text = sendStreamRequestTo(url, body, allowCumulativeSse = true, onDelta),
+                    warnings = listOf("当前 Qwen-MT 模型不支持 domains 提示，已忽略提示重试"),
+                )
+            }
+            throw e
+        }
+    }
 
     private fun buildChatBody(
         messages: List<JsonObject>,
@@ -430,7 +540,7 @@ class LlmClient(private val profile: LlmProfile) {
         maxTokens: Int? = null,
     ): ChatOutput {
         val body = buildChatBody(messages, modelOverride, temperature, maxTokens, stream = false)
-        return requestWithEffortFallback(body)
+        return requestWithCompatFallback(body)
     }
 
     suspend fun chatStream(
@@ -439,26 +549,30 @@ class LlmClient(private val profile: LlmProfile) {
         onDelta: (String) -> Unit,
         onReset: () -> Unit,
     ): ChatOutput {
+        val url = endpoint()
         val body = buildChatBody(messages, modelOverride, null, null, stream = true)
-        return try {
-            val text = sendStreamRequest(body, onDelta)
-            ChatOutput(text = text)
-        } catch (e: LlmException.Api) {
-            if (shouldRetryWithoutEffort(e)) {
-                onReset()
-                val stripped = LinkedHashMap(body).apply {
-                    remove("reasoning_effort")
-                    remove("reasoning")
-                }
-                val text = sendStreamRequest(stripped, onDelta)
-                ChatOutput(
-                    text = text,
-                    warnings = listOf("网关不支持推理强度，本次已按默认强度发送"),
+        val state = CompatRetryState()
+        val warnings = ArrayList<String>()
+
+        for (attempt in 0 until 5) {
+            if (attempt > 0) onReset()
+            try {
+                val text = sendStreamRequestTo(url, body, allowCumulativeSse = false, onDelta)
+                return ChatOutput(text = text, warnings = warnings)
+            } catch (e: LlmException.Api) {
+                val applied = applyCompatFallback(
+                    body = body,
+                    statusCode = e.statusCode,
+                    message = e.message ?: "",
+                    allowStreamFallback = false,
+                    state = state,
+                    warnings = warnings,
                 )
-            } else {
+                if (applied != null) continue
                 throw e
             }
         }
+        error("compat retry loop exhausted")
     }
 
     suspend fun chatVision(
@@ -524,17 +638,25 @@ class LlmClient(private val profile: LlmProfile) {
             )
         }
         applyReasoningEffort(body)
-        return requestWithEffortFallback(body)
+        return requestWithCompatFallback(body)
     }
 
     suspend fun testConnection(): String {
+        val model = resolveModel(profile, false)
+        if (isQwenMtModel(model)) {
+            return translateQwenMt(
+                text = "Hello",
+                opts = QwenMtOptions(sourceLang = "auto", targetLang = "Chinese"),
+                modelOverride = model,
+            ).text
+        }
         val msgs = listOf(
             buildJsonObject {
                 put("role", "user")
                 put("content", "Reply with exactly: ok")
             }
         )
-        return chat(msgs, temperature = 0.0, maxTokens = 16).text
+        return chat(msgs, modelOverride = model, temperature = 0.0, maxTokens = 16).text
     }
 
     suspend fun listModels(): List<String> = withContext(Dispatchers.IO) {
@@ -565,34 +687,236 @@ class LlmClient(private val profile: LlmProfile) {
         }
     }
 
-    private fun shouldRetryWithoutEffort(e: LlmException.Api): Boolean {
-        val effortSet = profile.reasoningEffort.trim().isNotEmpty()
-        val is400or422 = e.statusCode == 400 || e.statusCode == 422
-        val lower = (e.message ?: "").lowercase()
-        return effortSet && is400or422 && (lower.contains("reason") || lower.contains("effort"))
-    }
+    private suspend fun requestWithCompatFallback(body: MutableMap<String, JsonElement>): ChatOutput {
+        val url = endpoint()
+        val state = CompatRetryState()
+        val warnings = ArrayList<String>()
+        var useStream = false
 
-    private suspend fun requestWithEffortFallback(body: MutableMap<String, JsonElement>): ChatOutput {
-        return try {
-            ChatOutput(text = sendRequest(body))
-        } catch (e: LlmException.Api) {
-            if (shouldRetryWithoutEffort(e)) {
-                val stripped = LinkedHashMap(body).apply {
-                    remove("reasoning_effort")
-                    remove("reasoning")
+        for (attempt in 0 until 5) {
+            try {
+                val text = if (useStream) {
+                    sendStreamRequestTo(url, body, allowCumulativeSse = false) {}
+                } else {
+                    sendRequestTo(url, body)
                 }
-                ChatOutput(
-                    text = sendRequest(stripped),
-                    warnings = listOf("网关不支持推理强度，本次已按默认强度发送"),
-                )
-            } else {
-                throw e
+                return ChatOutput(text = text, warnings = warnings)
+            } catch (e: LlmException.Api) {
+                val switchedStream = applyCompatFallback(
+                    body = body,
+                    statusCode = e.statusCode,
+                    message = e.message ?: "",
+                    allowStreamFallback = true,
+                    state = state,
+                    warnings = warnings,
+                ) ?: throw e
+                if (switchedStream) useStream = true
             }
         }
+        error("compat retry loop exhausted")
     }
 
-    private suspend fun sendRequest(body: Map<String, JsonElement>): String = withContext(Dispatchers.IO) {
-        val conn = openConnection(endpoint(), method = "POST", accept = "application/json")
+    private fun stripQwenMtDomains(body: MutableMap<String, JsonElement>): Boolean {
+        val opts = body["translation_options"] as? JsonObject ?: return false
+        if (!opts.containsKey("domains")) return false
+        body["translation_options"] = buildJsonObject {
+            for ((k, v) in opts) {
+                if (k != "domains") put(k, v)
+            }
+        }
+        return true
+    }
+
+    private fun extractMessageText(content: JsonElement): String = when (content) {
+        is JsonPrimitive -> content.contentOrNull ?: ""
+        is JsonArray -> content.mapNotNull { part ->
+            when (part) {
+                is JsonObject -> (part["text"] as? JsonPrimitive)?.contentOrNull
+                is JsonPrimitive -> part.contentOrNull
+                else -> null
+            }
+        }.joinToString("\n")
+        else -> ""
+    }
+
+    private fun prependTextToContent(content: JsonElement, prefix: String, textType: String): JsonElement = when (content) {
+        is JsonPrimitive -> {
+            val existing = content.contentOrNull ?: ""
+            JsonPrimitive(if (existing.isEmpty()) prefix else "$prefix\n\n$existing")
+        }
+        is JsonArray -> {
+            val list = content.toMutableList()
+            val firstObj = list.firstOrNull() as? JsonObject
+            val firstType = (firstObj?.get("type") as? JsonPrimitive)?.contentOrNull ?: ""
+            val firstText = (firstObj?.get("text") as? JsonPrimitive)?.contentOrNull
+            if (firstObj != null && (firstType == "text" || firstType == "input_text") && firstText != null) {
+                list[0] = buildJsonObject {
+                    for ((k, v) in firstObj) {
+                        if (k == "text") put("text", "$prefix\n\n$firstText") else put(k, v)
+                    }
+                }
+            } else {
+                list.add(0, buildJsonObject {
+                    put("type", textType)
+                    put("text", "$prefix\n\n")
+                })
+            }
+            JsonArray(list)
+        }
+        else -> JsonPrimitive(prefix)
+    }
+
+    private fun foldSystemIntoUser(body: MutableMap<String, JsonElement>): Boolean {
+        val messagesArr = body["messages"] as? JsonArray
+        if (messagesArr != null) {
+            val sysParts = ArrayList<String>()
+            val kept = ArrayList<JsonElement>(messagesArr.size)
+            var removedAny = false
+            for (elem in messagesArr) {
+                val obj = elem as? JsonObject
+                val role = (obj?.get("role") as? JsonPrimitive)?.contentOrNull ?: ""
+                if (role == "system") {
+                    removedAny = true
+                    val text = obj?.get("content")?.let(::extractMessageText)?.trim().orEmpty()
+                    if (text.isNotEmpty()) sysParts.add(text)
+                } else {
+                    kept.add(elem)
+                }
+            }
+            if (!removedAny) return false
+            val sysJoined = sysParts.joinToString("\n\n")
+            if (sysJoined.isNotEmpty()) {
+                val userIdx = kept.indexOfFirst {
+                    ((it as? JsonObject)?.get("role") as? JsonPrimitive)?.contentOrNull == "user"
+                }
+                if (userIdx >= 0) {
+                    val userObj = kept[userIdx] as JsonObject
+                    val oldContent = userObj["content"] ?: JsonPrimitive("")
+                    val newContent = prependTextToContent(oldContent, sysJoined, "text")
+                    kept[userIdx] = buildJsonObject {
+                        for ((k, v) in userObj) {
+                            if (k == "content") put("content", newContent) else put(k, v)
+                        }
+                        if (!userObj.containsKey("content")) put("content", newContent)
+                    }
+                } else {
+                    kept.add(0, buildJsonObject {
+                        put("role", "user")
+                        put("content", sysJoined)
+                    })
+                }
+            }
+            body["messages"] = JsonArray(kept)
+            return true
+        }
+
+        val instrVal = body.remove("instructions")
+        if (instrVal != null) {
+            val instr = (instrVal as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val inputArr = body["input"] as? JsonArray
+            if (instr.isNotEmpty() && inputArr != null) {
+                val list = inputArr.toMutableList()
+                val userIdx = list.indexOfFirst {
+                    ((it as? JsonObject)?.get("role") as? JsonPrimitive)?.contentOrNull == "user"
+                }
+                if (userIdx >= 0) {
+                    val userObj = list[userIdx] as JsonObject
+                    val oldContent = userObj["content"] ?: JsonPrimitive("")
+                    val newContent = prependTextToContent(oldContent, instr, "input_text")
+                    list[userIdx] = buildJsonObject {
+                        for ((k, v) in userObj) {
+                            if (k == "content") put("content", newContent) else put(k, v)
+                        }
+                        if (!userObj.containsKey("content")) put("content", newContent)
+                    }
+                } else {
+                    list.add(0, buildJsonObject {
+                        put("role", "user")
+                        put("content", instr)
+                    })
+                }
+                body["input"] = JsonArray(list)
+            }
+            return true
+        }
+
+        return false
+    }
+
+    private fun applyCompatFallback(
+        body: MutableMap<String, JsonElement>,
+        statusCode: Int?,
+        message: String,
+        allowStreamFallback: Boolean,
+        state: CompatRetryState,
+        warnings: MutableList<String>,
+    ): Boolean? {
+        if (statusCode != 400 && statusCode != 422) return null
+        val lower = message.lowercase()
+
+        if (!state.strippedEffort &&
+            (body.containsKey("reasoning_effort") || body.containsKey("reasoning")) &&
+            (lower.contains("reason") || lower.contains("effort"))
+        ) {
+            body.remove("reasoning_effort")
+            body.remove("reasoning")
+            state.strippedEffort = true
+            warnings.add("网关不支持推理强度，本次已按默认强度发送")
+            return false
+        }
+
+        if (!state.foldedSystem &&
+            lower.contains("role") &&
+            (lower.contains("[user, assistant]") ||
+                lower.contains("user, assistant") ||
+                lower.contains("system") ||
+                lower.contains("not support") ||
+                lower.contains("invalid")) &&
+            foldSystemIntoUser(body)
+        ) {
+            state.foldedSystem = true
+            return false
+        }
+
+        val streamVal = (body["stream"] as? JsonPrimitive)?.booleanOrNull
+        if (allowStreamFallback &&
+            !state.switchedToStream &&
+            streamVal == false &&
+            (lower.contains("only support stream") ||
+                lower.contains("stream mode") ||
+                lower.contains("enable_thinking"))
+        ) {
+            body["stream"] = JsonPrimitive(true)
+            state.switchedToStream = true
+            return true
+        }
+
+        if (!state.strippedTemperature &&
+            body.containsKey("temperature") &&
+            lower.contains("temperature")
+        ) {
+            body.remove("temperature")
+            state.strippedTemperature = true
+            return false
+        }
+
+        if (!state.adjustedMaxTokens &&
+            body.containsKey("max_tokens") &&
+            lower.contains("max_tokens")
+        ) {
+            state.adjustedMaxTokens = true
+            val v = body.remove("max_tokens")
+            if (v != null && lower.contains("max_completion_tokens")) {
+                body["max_completion_tokens"] = v
+            }
+            return false
+        }
+
+        return null
+    }
+
+    private suspend fun sendRequestTo(urlStr: String, body: Map<String, JsonElement>): String = withContext(Dispatchers.IO) {
+        val conn = openConnection(urlStr, method = "POST", accept = "application/json")
         val handle = currentCoroutineContext().job.invokeOnCompletion { conn.disconnect() }
         try {
             val payloadBytes = JsonObject(body).toString().toByteArray(Charsets.UTF_8)
@@ -615,11 +939,13 @@ class LlmClient(private val profile: LlmProfile) {
         }
     }
 
-    private suspend fun sendStreamRequest(
+    private suspend fun sendStreamRequestTo(
+        urlStr: String,
         body: Map<String, JsonElement>,
+        allowCumulativeSse: Boolean,
         onDelta: (String) -> Unit,
     ): String = withContext(Dispatchers.IO) {
-        val conn = openConnection(endpoint(), method = "POST", accept = "text/event-stream")
+        val conn = openConnection(urlStr, method = "POST", accept = "text/event-stream")
         val handle = currentCoroutineContext().job.invokeOnCompletion { conn.disconnect() }
         try {
             val payloadBytes = JsonObject(body).toString().toByteArray(Charsets.UTF_8)
@@ -657,6 +983,16 @@ class LlmClient(private val profile: LlmProfile) {
                             ?: continue
                         val delta = LlmParsing.extractSseDelta(obj)
                         if (delta != null) {
+                            val currentRaw = rawFull.toString()
+                            if (allowCumulativeSse && currentRaw.isNotEmpty()) {
+                                if (delta == currentRaw) continue
+                                if (delta.length > currentRaw.length && delta.startsWith(currentRaw)) {
+                                    val suffix = delta.substring(currentRaw.length)
+                                    rawFull.append(suffix)
+                                    sanitizer.push(suffix)?.let(onDelta)
+                                    continue
+                                }
+                            }
                             rawFull.append(delta)
                             sanitizer.push(delta)?.let(onDelta)
                         } else if (rawFull.isEmpty()) {

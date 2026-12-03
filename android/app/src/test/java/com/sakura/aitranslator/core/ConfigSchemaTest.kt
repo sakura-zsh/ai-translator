@@ -121,4 +121,22 @@ class ConfigSchemaTest {
         assertEquals("low", sanitizeReasoningEffort("minimal"))
         assertEquals("", sanitizeReasoningEffort("unknown"))
     }
+
+    @Test
+    fun qwenMtDetectionAndV1Migration() {
+        assertTrue(isQwenMtModel("qwen-mt-flash"))
+        assertTrue(isQwenMtModel("qwen-mt-plus"))
+        assertTrue(isQwenMtModel("qwen/qwen-mt-turbo"))
+        assertFalse(isQwenMtModel("qwen-plus"))
+        assertFalse(isQwenMtModel("qwen-mt-image"))
+        assertTrue(likelyReasoningModel("qvq-max"))
+
+        val v1 = parseAppConfigFromJson("""{"version":1,"translation":{"auto_dictionary":true}}""")
+        assertEquals(ConfigConstants.CURRENT_CONFIG_VERSION, v1.version)
+        assertFalse(v1.translation.autoDictionary)
+
+        val v2 = parseAppConfigFromJson("""{"version":2,"translation":{"auto_dictionary":true}}""")
+        assertEquals(2, v2.version)
+        assertTrue(v2.translation.autoDictionary)
+    }
 }

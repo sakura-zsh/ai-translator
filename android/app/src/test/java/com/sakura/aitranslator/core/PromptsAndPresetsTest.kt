@@ -43,5 +43,33 @@ class PromptsAndPresetsTest {
     fun unknownSceneFallsBackToGeneral() {
         val s = Presets.getScene("nonexistent", emptyList())
         assertEquals("general", s.id)
+        assertEquals("dictionary", Presets.DICTIONARY_SCENE_ID)
+        assertEquals("词典模式", Presets.getScene(Presets.DICTIONARY_SCENE_ID, emptyList()).label)
+    }
+
+    @Test
+    fun dictionaryPromptUsesMarkdownAndMarkdownParserWorks() {
+        val p = Prompts.buildDictionaryPrompt("auto", "zh", "", null)
+        assertTrue(p.contains("Markdown"))
+        assertTrue(p.contains("## <Headword>"))
+        assertTrue(p.contains("automatically reverse the direction"))
+
+        val md = "## chinese `/ˈtʃaɪniːz/`\n\n### 释义\n- **n.** 汉语；中文\n\n### 例句\n- She speaks fluent Chinese.\n  她中文说得很流利。"
+        assertTrue(MarkdownParser.hasRichFormatting(md))
+        val blocks = MarkdownParser.parseResultBlocks(md, isDict = true)
+        assertEquals(ResultBlock.Heading(2, "chinese", "/ˈtʃaɪniːz/"), blocks[0])
+        assertEquals(ResultBlock.Heading(3, "释义"), blocks[1])
+        val defs = blocks[2] as ResultBlock.ListBlock
+        assertEquals("n.", defs.items[0].pos)
+        assertEquals("汉语；中文", defs.items[0].text)
+
+        assertEquals(
+            "Chinese" to "English",
+            Translator.resolveQwenMtLangs("中文", "auto", "zh"),
+        )
+        assertEquals(
+            "auto" to "Chinese",
+            Translator.resolveQwenMtLangs("chinese", "auto", "zh"),
+        )
     }
 }

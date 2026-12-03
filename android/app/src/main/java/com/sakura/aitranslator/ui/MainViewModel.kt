@@ -15,6 +15,7 @@ import com.sakura.aitranslator.core.JevClient
 import com.sakura.aitranslator.core.JevConfig
 import com.sakura.aitranslator.core.LlmClient
 import com.sakura.aitranslator.core.LlmProfile
+import com.sakura.aitranslator.core.Presets
 import com.sakura.aitranslator.core.Translator
 import com.sakura.aitranslator.core.encodeAppConfigToJson
 import com.sakura.aitranslator.core.parseAppConfigFromJson
@@ -373,6 +374,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     busy = true,
                     resultText = "",
+                    lastResultMode = if (cfg.translation.scene == Presets.DICTIONARY_SCENE_ID) "dict" else "text",
                     status = "正在翻译…",
                 )
             }

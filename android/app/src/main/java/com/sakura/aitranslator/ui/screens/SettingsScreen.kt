@@ -959,7 +959,7 @@ private fun TranslationSettingsSection(
     )
 
     SettingsSwitchRow(
-        label = "单词 / 短语自动切换词典模式（音标、词性、释义、例句）",
+        label = "通用模式下，英文单词 / 短语自动切换词典模式（默认关闭，也可直接在顶部选择「词典模式」）",
         checked = draft.translation.autoDictionary,
         onCheckedChange = { v -> onUpdateTranslation { it.copy(autoDictionary = v) } },
     )

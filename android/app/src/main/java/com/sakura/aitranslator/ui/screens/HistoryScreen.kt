@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sakura.aitranslator.core.AppConfig
 import com.sakura.aitranslator.core.HistoryEntry
+import com.sakura.aitranslator.core.MarkdownParser
 import com.sakura.aitranslator.ui.theme.LocalExtendedColors
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -338,7 +339,7 @@ fun HistoryScreen(
                                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
                                 )
                                 Text(
-                                    text = entry.resultText,
+                                    text = MarkdownParser.stripMarkdownPreview(entry.resultText),
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurface,

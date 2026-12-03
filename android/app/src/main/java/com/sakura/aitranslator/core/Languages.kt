@@ -57,4 +57,28 @@ object Languages {
         "uk" -> "Ukrainian"
         else -> code
     }
+
+    fun qwenMtLanguageName(code: String): String = when (code) {
+        "auto" -> "auto"
+        "zh" -> "Chinese"
+        "en" -> "English"
+        "ja" -> "Japanese"
+        "ko" -> "Korean"
+        "fr" -> "French"
+        "de" -> "German"
+        "es" -> "Spanish"
+        "ru" -> "Russian"
+        "pt" -> "Portuguese"
+        "it" -> "Italian"
+        "vi" -> "Vietnamese"
+        "th" -> "Thai"
+        "ar" -> "Arabic"
+        "hi" -> "Hindi"
+        "id" -> "Indonesian"
+        "tr" -> "Turkish"
+        "nl" -> "Dutch"
+        "pl" -> "Polish"
+        "uk" -> "Ukrainian"
+        else -> code
+    }
 }

@@ -41,15 +41,29 @@ object Prompts {
         } else {
             "The source language is $source."
         }
+        val reverseTo = if (sourceLang == "auto") {
+            "the most likely intended language " +
+                "(English if the input is Chinese; Simplified Chinese if the input is English; " +
+                "otherwise a natural counterpart of $target)"
+        } else {
+            source
+        }
 
         val sb = StringBuilder(
             "You are a concise, authoritative bilingual dictionary assistant. " +
                 "$sourceClause Explain the user's word or short phrase in $target. " +
-                "Format the answer cleanly in plain text with:\n" +
-                "1. Headword & IPA pronunciation (e.g. /.../)\n" +
-                "2. Part(s) of speech & concise definitions\n" +
-                "3. 1-2 natural example sentences with $target translations\n" +
-                "4. Common collocations or usage notes (if helpful, keep brief).\n" +
+                "If the input is already written in $target, automatically reverse the direction " +
+                "and explain it in $reverseTo instead. " +
+                "Format the answer cleanly in Markdown using this structure:\n" +
+                "## <Headword> `/IPA or phonetic/`\n" +
+                "(omit the phonetic part if not applicable)\n\n" +
+                "### <Definitions heading in the explanation language, e.g. 释义 or Definitions>\n" +
+                "- **pos.** concise definitions (one bullet per part of speech, e.g. `- **n.** 汉语；中文`)\n\n" +
+                "### <Examples heading in the explanation language, e.g. 例句 or Examples>\n" +
+                "- Natural example sentence\n" +
+                "  Translation in the explanation language\n\n" +
+                "### <Collocations heading in the explanation language, e.g. 常用搭配 or Collocations> (omit section if not helpful)\n" +
+                "- `collocation` — brief meaning\n\n" +
                 "Output only the final dictionary entry wrapped in <final_translation> and </final_translation> tags. " +
                 "Keep any reasoning outside those tags."
         )

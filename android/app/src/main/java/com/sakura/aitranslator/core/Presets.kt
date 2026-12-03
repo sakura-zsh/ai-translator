@@ -10,9 +10,11 @@ data class ScenePreset(
 object Presets {
     const val AUTO_SCENE_ID = "auto"
     const val AUTO_SCENE_LABEL = "自动判断（Jev）"
+    const val DICTIONARY_SCENE_ID = "dictionary"
 
     val BUILTIN_SCENES: List<ScenePreset> = listOf(
         ScenePreset("general", "通用", "", true),
+        ScenePreset("dictionary", "词典模式", "", true),
         ScenePreset(
             "academic",
             "学术论文",

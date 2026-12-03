@@ -27,7 +27,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
@@ -80,12 +79,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sakura.aitranslator.core.ConfigConstants
 import com.sakura.aitranslator.core.Languages
+import com.sakura.aitranslator.core.MarkdownParser
 import com.sakura.aitranslator.core.Presets
 import com.sakura.aitranslator.core.displayModelLabel
 import com.sakura.aitranslator.core.sanitizeReasoningEffort
 import com.sakura.aitranslator.ui.MainUiState
+import com.sakura.aitranslator.ui.components.ResultView
 import com.sakura.aitranslator.ui.theme.LocalExtendedColors
-import com.sakura.aitranslator.ui.theme.MonoTextStyle
 
 @Composable
 fun TranslateScreen(
@@ -113,6 +113,7 @@ fun TranslateScreen(
     val cfg = state.config
     val activeProfile = cfg.getActiveProfile()
     val ext = LocalExtendedColors.current
+    var showRawResult by remember { mutableStateOf(false) }
 
     val allScenes = remember(cfg.translation.customScenes) {
         Presets.allScenePresets(cfg.translation.customScenes)
@@ -561,8 +562,9 @@ fun TranslateScreen(
                         BasicTextField(
                             value = state.sourceText,
                             onValueChange = onSourceChange,
-                            textStyle = MonoTextStyle.copy(
-                                fontSize = 15.sp,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 15.5.sp,
+                                lineHeight = 25.sp,
                                 color = MaterialTheme.colorScheme.onSurface,
                             ),
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -574,7 +576,7 @@ fun TranslateScreen(
                                     if (state.sourceText.isEmpty()) {
                                         Text(
                                             text = "输入要翻译的文本，或点右上角图片图标使用 Vision 识别翻译…",
-                                            style = MonoTextStyle.copy(fontSize = 15.sp),
+                                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
                                             color = MaterialTheme.colorScheme.outline,
                                         )
                                     }
@@ -623,6 +625,31 @@ fun TranslateScreen(
                             }
                         }
                         Spacer(Modifier.weight(1f))
+                        if (state.resultText.isNotBlank() &&
+                            (state.lastResultMode == "dict" || MarkdownParser.hasRichFormatting(state.resultText))
+                        ) {
+                            Surface(
+                                onClick = { showRawResult = !showRawResult },
+                                shape = CircleShape,
+                                color = if (showRawResult) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                            ) {
+                                Text(
+                                    text = if (showRawResult) "排版" else "纯文本",
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (showRawResult) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                        }
                         IconButton(
                             onClick = onToggleFavorite,
                             enabled = state.sourceText.isNotBlank() && state.resultText.isNotBlank(),
@@ -667,25 +694,15 @@ fun TranslateScreen(
                             .fillMaxWidth()
                             .weight(1f)
                             .verticalScroll(rememberScrollState())
-                            .padding(14.dp),
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                     ) {
-                        if (state.resultText.isEmpty()) {
-                            Text(
-                                text = "译文将显示在此处…",
-                                style = MonoTextStyle.copy(fontSize = 15.sp),
-                                color = MaterialTheme.colorScheme.outline,
-                            )
-                        } else {
-                            SelectionContainer {
-                                Text(
-                                    text = state.resultText,
-                                    style = MonoTextStyle.copy(
-                                        fontSize = 15.sp,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    ),
-                                )
-                            }
-                        }
+                        ResultView(
+                            text = state.resultText,
+                            mode = state.lastResultMode,
+                            busy = state.busy,
+                            rawMode = showRawResult,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
             }

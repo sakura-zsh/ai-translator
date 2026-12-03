@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonObject
 import java.util.UUID
 
 object ConfigConstants {
+    const val CURRENT_CONFIG_VERSION = 2
     const val MODEL_AUTO = "__auto__"
     const val MODEL_VISION = "__vision__"
 
@@ -50,13 +51,19 @@ object ConfigConstants {
 }
 
 private val REASONING_MODEL_REGEX = Regex(
-    "(?i)reasoner|[-_]r1\\b|qwq|o[134](-|$|\\b)|thinking|deepseek-r\\d"
+    "(?i)reasoner|[-_]r1\\b|qwq|qvq|o[134](-|$|\\b)|thinking|deepseek-r\\d"
 )
 
 fun newShortId(): String = UUID.randomUUID().toString().replace("-", "").take(12)
 
 fun isSentinelModel(model: String): Boolean =
     model == ConfigConstants.MODEL_AUTO || model == ConfigConstants.MODEL_VISION
+
+fun isQwenMtModel(name: String): Boolean {
+    val lower = name.trim().lowercase()
+    val bare = lower.substringAfterLast('/')
+    return bare.startsWith("qwen-mt") && !bare.contains("image")
+}
 
 fun likelyReasoningModel(name: String): Boolean = REASONING_MODEL_REGEX.containsMatchIn(name)
 
@@ -322,7 +329,7 @@ data class TranslationConfig(
     @SerialName("supplementary_prompt") val supplementaryPrompt: String = "",
     @SerialName("ocr_langs") val ocrLangs: String = "eng+chi_sim",
     @SerialName("auto_copy_result") val autoCopyResult: Boolean = false,
-    @SerialName("auto_dictionary") val autoDictionary: Boolean = true,
+    @SerialName("auto_dictionary") val autoDictionary: Boolean = false,
     val scene: String = "general",
     val glossary: Map<String, String> = emptyMap(),
     @SerialName("tesseract_path") val tesseractPath: String = "",
@@ -380,7 +387,7 @@ data class TranslationConfig(
                 supplementaryPrompt = obj.str("supplementary_prompt") ?: "",
                 ocrLangs = obj.str("ocr_langs") ?: "eng+chi_sim",
                 autoCopyResult = obj.bool("auto_copy_result") ?: false,
-                autoDictionary = obj.bool("auto_dictionary") ?: true,
+                autoDictionary = obj.bool("auto_dictionary") ?: false,
                 scene = obj.str("scene") ?: "general",
                 glossary = glossaryMap,
                 tesseractPath = obj.str("tesseract_path") ?: "",
@@ -527,7 +534,7 @@ data class FavoriteEntry(
 
 @Serializable
 data class AppConfig(
-    val version: Int = 1,
+    val version: Int = ConfigConstants.CURRENT_CONFIG_VERSION,
     @SerialName("active_profile_id") val activeProfileId: String = "default",
     val profiles: List<LlmProfile> = listOf(LlmProfile.defaultNamed()),
     val translation: TranslationConfig = TranslationConfig(),
@@ -715,13 +722,21 @@ data class AppConfig(
                 ?.take(ConfigConstants.FAVORITES_MAX)
                 ?: emptyList()
 
+            val loadedVersion = obj.numInt("version") ?: 1
+            val rawTranslation = (obj["translation"] as? JsonObject)
+                ?.let(TranslationConfig::fromJsonObject)
+                ?: TranslationConfig()
+            val translation = if (loadedVersion < 2) {
+                rawTranslation.copy(autoDictionary = false)
+            } else {
+                rawTranslation
+            }
+
             return AppConfig(
-                version = obj.numInt("version") ?: 1,
+                version = maxOf(loadedVersion, ConfigConstants.CURRENT_CONFIG_VERSION),
                 activeProfileId = active,
                 profiles = profiles,
-                translation = (obj["translation"] as? JsonObject)
-                    ?.let(TranslationConfig::fromJsonObject)
-                    ?: TranslationConfig(),
+                translation = translation,
                 ui = (obj["ui"] as? JsonObject)?.let(UiConfig::fromJsonObject) ?: UiConfig(),
                 tts = (obj["tts"] as? JsonObject)?.let(TtsConfig::fromJsonObject) ?: TtsConfig(),
                 jev = (obj["jev"] as? JsonObject)?.let(JevConfig::fromJsonObject) ?: JevConfig(),
