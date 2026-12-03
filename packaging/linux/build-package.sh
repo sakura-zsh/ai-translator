@@ -35,6 +35,10 @@ rsync -a \
   --exclude='packaging/linux/*.tar.gz' \
   --exclude='packaging/windows/dist/' \
   --exclude='packaging/windows/build/' \
+  --exclude='android/' \
+  --exclude='.ruff_cache/' \
+  --exclude='.pytest_cache/' \
+  --exclude='.workbuddy/' \
   --exclude='.git/' \
   "$ROOT/" "$STAGE_SRC/"
 
