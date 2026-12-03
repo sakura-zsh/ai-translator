@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::config::schema::{resolve_model, ApiProtocol, LlmProfile};
+use crate::config::schema::{is_qwen_mt_model, resolve_model, ApiProtocol, LlmProfile};
 use crate::imaging::sniff_image_mime;
 
 #[derive(Debug, Error)]
@@ -174,6 +174,23 @@ pub struct ChatOutput {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct QwenMtOptions {
+    pub source_lang: String,
+    pub target_lang: String,
+    pub domains: Option<String>,
+    pub terms: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct CompatRetryState {
+    stripped_effort: bool,
+    folded_system: bool,
+    switched_to_stream: bool,
+    stripped_temperature: bool,
+    adjusted_max_tokens: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmClient {
     profile: LlmProfile,
@@ -197,6 +214,10 @@ impl LlmClient {
             }
         }
         base
+    }
+
+    pub fn chat_completions_endpoint(&self) -> String {
+        format!("{}/chat/completions", self.api_base())
     }
 
     pub fn endpoint(&self) -> String {
@@ -257,6 +278,159 @@ impl LlmClient {
         body
     }
 
+    fn build_qwen_mt_body(
+        text: &str,
+        model: &str,
+        opts: &QwenMtOptions,
+        stream: bool,
+    ) -> Map<String, Value> {
+        let mut trans_opts = Map::new();
+        trans_opts.insert(
+            "source_lang".into(),
+            json!(if opts.source_lang.trim().is_empty() {
+                "auto"
+            } else {
+                opts.source_lang.trim()
+            }),
+        );
+        trans_opts.insert(
+            "target_lang".into(),
+            json!(if opts.target_lang.trim().is_empty() {
+                "Chinese"
+            } else {
+                opts.target_lang.trim()
+            }),
+        );
+        if let Some(domains) = opts.domains.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            trans_opts.insert("domains".into(), json!(domains));
+        }
+        if !opts.terms.is_empty() {
+            let terms: Vec<Value> = opts
+                .terms
+                .iter()
+                .filter(|(s, t)| !s.trim().is_empty() && !t.trim().is_empty())
+                .map(|(s, t)| json!({ "source": s.trim(), "target": t.trim() }))
+                .collect();
+            if !terms.is_empty() {
+                trans_opts.insert("terms".into(), Value::Array(terms));
+            }
+        }
+
+        let mut body = Map::new();
+        body.insert("model".into(), json!(model));
+        body.insert(
+            "messages".into(),
+            json!([{ "role": "user", "content": text }]),
+        );
+        body.insert("stream".into(), json!(stream));
+        body.insert("translation_options".into(), Value::Object(trans_opts));
+        body
+    }
+
+    pub async fn translate_qwen_mt(
+        &self,
+        text: &str,
+        opts: &QwenMtOptions,
+        model_override: Option<&str>,
+    ) -> Result<ChatOutput, LlmError> {
+        let model_name = model_override
+            .map(String::from)
+            .unwrap_or_else(|| resolve_model(&self.profile, false));
+        let url = self.chat_completions_endpoint();
+        let mut body = Self::build_qwen_mt_body(text, &model_name, opts, false);
+
+        match self.send_request_to(&url, &body).await {
+            Ok(text) => Ok(ChatOutput {
+                text,
+                warnings: Vec::new(),
+            }),
+            Err(LlmError::Api {
+                message,
+                status_code,
+            }) => {
+                let lower = message.to_ascii_lowercase();
+                let is_400_422 = matches!(status_code, Some(400 | 422));
+                if is_400_422 && lower.contains("domain") && strip_qwen_mt_domains(&mut body) {
+                    warn!("Qwen-MT rejected domains ({status_code:?}); retrying without domains");
+                    let text = self.send_request_to(&url, &body).await?;
+                    return Ok(ChatOutput {
+                        text,
+                        warnings: vec!["当前 Qwen-MT 模型不支持 domains 提示，已忽略提示重试".to_string()],
+                    });
+                }
+                if is_400_422
+                    && (lower.contains("only support stream") || lower.contains("stream mode"))
+                {
+                    body.insert("stream".into(), json!(true));
+                    let text = self
+                        .send_stream_request_to(&url, &body, true, &mut |_| {})
+                        .await?;
+                    return Ok(ChatOutput {
+                        text,
+                        warnings: Vec::new(),
+                    });
+                }
+                Err(LlmError::Api {
+                    message,
+                    status_code,
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    pub async fn translate_qwen_mt_stream<F, R>(
+        &self,
+        text: &str,
+        opts: &QwenMtOptions,
+        model_override: Option<&str>,
+        mut on_delta: F,
+        mut on_reset: R,
+    ) -> Result<ChatOutput, LlmError>
+    where
+        F: FnMut(&str) + Send,
+        R: FnMut() + Send,
+    {
+        let model_name = model_override
+            .map(String::from)
+            .unwrap_or_else(|| resolve_model(&self.profile, false));
+        let url = self.chat_completions_endpoint();
+        let mut body = Self::build_qwen_mt_body(text, &model_name, opts, true);
+
+        match self
+            .send_stream_request_to(&url, &body, true, &mut on_delta)
+            .await
+        {
+            Ok(text) => Ok(ChatOutput {
+                text,
+                warnings: Vec::new(),
+            }),
+            Err(LlmError::Api {
+                message,
+                status_code,
+            }) => {
+                let lower = message.to_ascii_lowercase();
+                let is_400_422 = matches!(status_code, Some(400 | 422));
+                if is_400_422 && lower.contains("domain") && strip_qwen_mt_domains(&mut body) {
+                    warn!("Qwen-MT rejected domains ({status_code:?}); retrying stream without domains");
+                    on_reset();
+                    let text = self
+                        .send_stream_request_to(&url, &body, true, &mut on_delta)
+                        .await?;
+                    return Ok(ChatOutput {
+                        text,
+                        warnings: vec!["当前 Qwen-MT 模型不支持 domains 提示，已忽略提示重试".to_string()],
+                    });
+                }
+                Err(LlmError::Api {
+                    message,
+                    status_code,
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     pub async fn chat(
         &self,
         messages: &[Value],
@@ -265,7 +439,7 @@ impl LlmClient {
         max_tokens: Option<u32>,
     ) -> Result<ChatOutput, LlmError> {
         let body = self.build_chat_body(messages, model_override, temperature, max_tokens, false);
-        self.request_with_effort_fallback(body).await
+        self.request_with_compat_fallback(body).await
     }
 
     pub async fn chat_stream<F, R>(
@@ -279,42 +453,47 @@ impl LlmClient {
         F: FnMut(&str) + Send,
         R: FnMut() + Send,
     {
-        let body = self.build_chat_body(messages, model_override, None, None, true);
-        match self.send_stream_request(&body, &mut on_delta).await {
-            Ok(text) => Ok(ChatOutput {
-                text,
-                warnings: Vec::new(),
-            }),
-            Err(LlmError::Api {
-                message,
-                status_code,
-            }) => {
-                let effort_set = !self.profile.reasoning_effort.trim().is_empty();
-                let is_400_422 = matches!(status_code, Some(400 | 422));
-                let lower = message.to_ascii_lowercase();
-                if effort_set && is_400_422 && (lower.contains("reason") || lower.contains("effort"))
-                {
-                    warn!(
-                        "API rejected reasoning_effort ({:?}); retrying stream without it",
-                        status_code
-                    );
-                    on_reset();
-                    let mut stripped = body;
-                    stripped.remove("reasoning_effort");
-                    stripped.remove("reasoning");
-                    let text = self.send_stream_request(&stripped, &mut on_delta).await?;
-                    return Ok(ChatOutput {
-                        text,
-                        warnings: vec!["网关不支持推理强度，本次已按默认强度发送".to_string()],
-                    });
-                }
+        let url = self.endpoint();
+        let mut body = self.build_chat_body(messages, model_override, None, None, true);
+        let mut state = CompatRetryState::default();
+        let mut warnings = Vec::new();
+
+        for attempt in 0..5 {
+            if attempt > 0 {
+                on_reset();
+            }
+            match self
+                .send_stream_request_to(&url, &body, false, &mut on_delta)
+                .await
+            {
+                Ok(text) => return Ok(ChatOutput { text, warnings }),
                 Err(LlmError::Api {
                     message,
                     status_code,
-                })
+                }) => {
+                    if apply_compat_fallback(
+                        &mut body,
+                        status_code,
+                        &message,
+                        false,
+                        &mut state,
+                        &mut warnings,
+                    )
+                    .is_some()
+                    {
+                        warn!("Stream API rejected parameter ({status_code:?}); retrying with compatibility adjustment");
+                        continue;
+                    }
+                    return Err(LlmError::Api {
+                        message,
+                        status_code,
+                    });
+                }
+                Err(other) => return Err(other),
             }
-            Err(other) => Err(other),
         }
+
+        unreachable!("compat retry loop always returns")
     }
 
     pub async fn chat_vision(
@@ -369,12 +548,27 @@ impl LlmClient {
         };
 
         self.apply_reasoning_effort(&mut body);
-        self.request_with_effort_fallback(body).await
+        self.request_with_compat_fallback(body).await
     }
 
     pub async fn test_connection(&self) -> Result<String, LlmError> {
+        let model = resolve_model(&self.profile, false);
+        if is_qwen_mt_model(&model) {
+            let out = self
+                .translate_qwen_mt(
+                    "Hello",
+                    &QwenMtOptions {
+                        source_lang: "auto".into(),
+                        target_lang: "Chinese".into(),
+                        ..Default::default()
+                    },
+                    Some(&model),
+                )
+                .await?;
+            return Ok(out.text);
+        }
         let msgs = vec![json!({ "role": "user", "content": "Reply with exactly: ok" })];
-        let out = self.chat(&msgs, None, Some(0.0), Some(16)).await?;
+        let out = self.chat(&msgs, Some(&model), Some(0.0), Some(16)).await?;
         Ok(out.text)
     }
 
@@ -418,51 +612,60 @@ impl LlmClient {
         }
     }
 
-    async fn request_with_effort_fallback(
+    async fn request_with_compat_fallback(
         &self,
-        body: Map<String, Value>,
+        mut body: Map<String, Value>,
     ) -> Result<ChatOutput, LlmError> {
-        match self.send_request(&body).await {
-            Ok(text) => Ok(ChatOutput {
-                text,
-                warnings: Vec::new(),
-            }),
-            Err(LlmError::Api {
-                message,
-                status_code,
-            }) => {
-                let effort_set = !self.profile.reasoning_effort.trim().is_empty();
-                let is_400_422 = matches!(status_code, Some(400 | 422));
-                let lower = message.to_ascii_lowercase();
-                if !effort_set
-                    || !is_400_422
-                    || (!lower.contains("reason") && !lower.contains("effort"))
-                {
+        let url = self.endpoint();
+        let mut state = CompatRetryState::default();
+        let mut warnings = Vec::new();
+        let mut use_stream = false;
+
+        for _ in 0..5 {
+            let res = if use_stream {
+                self.send_stream_request_to(&url, &body, false, &mut |_| {})
+                    .await
+            } else {
+                self.send_request_to(&url, &body).await
+            };
+
+            match res {
+                Ok(text) => return Ok(ChatOutput { text, warnings }),
+                Err(LlmError::Api {
+                    message,
+                    status_code,
+                }) => {
+                    if let Some(switched_stream) = apply_compat_fallback(
+                        &mut body,
+                        status_code,
+                        &message,
+                        true,
+                        &mut state,
+                        &mut warnings,
+                    ) {
+                        if switched_stream {
+                            use_stream = true;
+                        }
+                        warn!("API rejected parameter ({status_code:?}); retrying with compatibility adjustment");
+                        continue;
+                    }
                     return Err(LlmError::Api {
                         message,
                         status_code,
                     });
                 }
-                warn!(
-                    "API rejected reasoning_effort ({:?}); retrying without it",
-                    status_code
-                );
-                let mut stripped = body;
-                stripped.remove("reasoning_effort");
-                stripped.remove("reasoning");
-                let text = self.send_request(&stripped).await?;
-                Ok(ChatOutput {
-                    text,
-                    warnings: vec!["网关不支持推理强度，本次已按默认强度发送".to_string()],
-                })
+                Err(other) => return Err(other),
             }
-            Err(other) => Err(other),
         }
+
+        unreachable!("compat retry loop always returns")
     }
 
-    async fn send_stream_request<F>(
+    async fn send_stream_request_to<F>(
         &self,
+        url: &str,
         body: &Map<String, Value>,
+        allow_cumulative_sse: bool,
         on_delta: &mut F,
     ) -> Result<String, LlmError>
     where
@@ -473,7 +676,7 @@ impl LlmClient {
 
         let resp = self
             .http
-            .post(self.endpoint())
+            .post(url)
             .headers(headers)
             .json(body)
             .send()
@@ -519,46 +722,24 @@ impl LlmClient {
             while let Some(nl_idx) = line_buf.find('\n') {
                 let line = line_buf[..nl_idx].trim_end_matches('\r').to_string();
                 line_buf.drain(..=nl_idx);
-
-                let trimmed = line.trim();
-                if let Some(data_payload) = trimmed.strip_prefix("data:") {
-                    let payload = data_payload.trim();
-                    if payload.is_empty() || payload == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                        if let Some(delta) = extract_sse_delta(&val) {
-                            raw_full.push_str(&delta);
-                            if let Some(safe) = sanitizer.push(&delta) {
-                                on_delta(&safe);
-                            }
-                        } else if raw_full.is_empty() {
-                            if let Some(done_text) = extract_sse_completed_text(&val) {
-                                raw_full.push_str(&done_text);
-                                if let Some(safe) = sanitizer.push(&done_text) {
-                                    on_delta(&safe);
-                                }
-                            }
-                        }
-                    }
-                }
+                process_sse_line(
+                    &line,
+                    allow_cumulative_sse,
+                    &mut raw_full,
+                    &mut sanitizer,
+                    on_delta,
+                );
             }
         }
 
         // Flush any trailing line without newline
-        if let Some(data_payload) = line_buf.trim().strip_prefix("data:") {
-            let payload = data_payload.trim();
-            if !payload.is_empty() && payload != "[DONE]" {
-                if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                    if let Some(delta) = extract_sse_delta(&val) {
-                        raw_full.push_str(&delta);
-                        if let Some(safe) = sanitizer.push(&delta) {
-                            on_delta(&safe);
-                        }
-                    }
-                }
-            }
-        }
+        process_sse_line(
+            line_buf.trim(),
+            allow_cumulative_sse,
+            &mut raw_full,
+            &mut sanitizer,
+            on_delta,
+        );
 
         // Fallback if server didn't send SSE frames at all (e.g., returned raw JSON without JSON header)
         if raw_full.is_empty() && !full_body_if_non_sse.trim().is_empty() {
@@ -571,10 +752,10 @@ impl LlmClient {
         finalize_reply(&raw_full, status)
     }
 
-    async fn send_request(&self, body: &Map<String, Value>) -> Result<String, LlmError> {
+    async fn send_request_to(&self, url: &str, body: &Map<String, Value>) -> Result<String, LlmError> {
         let resp = self
             .http
-            .post(self.endpoint())
+            .post(url)
             .headers(self.headers())
             .json(body)
             .send()
@@ -594,6 +775,253 @@ impl LlmClient {
             LlmError::api(format!("Network error: {err}"), None)
         }
     }
+}
+
+fn process_sse_line<F>(
+    line: &str,
+    allow_cumulative_sse: bool,
+    raw_full: &mut String,
+    sanitizer: &mut StreamSanitizer,
+    on_delta: &mut F,
+) where
+    F: FnMut(&str) + Send,
+{
+    let Some(data_payload) = line.trim().strip_prefix("data:") else {
+        return;
+    };
+    let payload = data_payload.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(payload) else {
+        return;
+    };
+    if let Some(delta) = extract_sse_delta(&val) {
+        if allow_cumulative_sse && !raw_full.is_empty() {
+            if delta == *raw_full {
+                return;
+            }
+            if delta.len() > raw_full.len() && delta.starts_with(raw_full.as_str()) {
+                let suffix = delta[raw_full.len()..].to_string();
+                *raw_full = delta;
+                if let Some(safe) = sanitizer.push(&suffix) {
+                    on_delta(&safe);
+                }
+                return;
+            }
+        }
+        raw_full.push_str(&delta);
+        if let Some(safe) = sanitizer.push(&delta) {
+            on_delta(&safe);
+        }
+    } else if raw_full.is_empty() {
+        if let Some(done_text) = extract_sse_completed_text(&val) {
+            raw_full.push_str(&done_text);
+            if let Some(safe) = sanitizer.push(&done_text) {
+                on_delta(&safe);
+            }
+        }
+    }
+}
+
+fn strip_qwen_mt_domains(body: &mut Map<String, Value>) -> bool {
+    body.get_mut("translation_options")
+        .and_then(Value::as_object_mut)
+        .and_then(|obj| obj.remove("domains"))
+        .is_some()
+}
+
+fn extract_message_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.as_str())
+                    .map(String::from)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn prepend_text_to_content(content: &mut Value, prefix: &str, text_type: &str) {
+    match content {
+        Value::String(existing) => {
+            if existing.is_empty() {
+                *existing = prefix.to_string();
+            } else {
+                *existing = format!("{prefix}\n\n{existing}");
+            }
+        }
+        Value::Array(arr) => {
+            if let Some(first_text) = arr
+                .first()
+                .and_then(Value::as_object)
+                .filter(|obj| {
+                    let pt = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                    pt == "text" || pt == "input_text"
+                })
+                .and_then(|obj| obj.get("text"))
+                .and_then(Value::as_str)
+                .map(String::from)
+            {
+                if let Some(obj) = arr[0].as_object_mut() {
+                    obj.insert("text".into(), json!(format!("{prefix}\n\n{first_text}")));
+                }
+            } else {
+                arr.insert(0, json!({ "type": text_type, "text": format!("{prefix}\n\n") }));
+            }
+        }
+        _ => {
+            *content = json!(prefix);
+        }
+    }
+}
+
+fn fold_system_into_user(body: &mut Map<String, Value>) -> bool {
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        let mut sys_parts = Vec::new();
+        let mut kept = Vec::with_capacity(messages.len());
+        let mut removed_any = false;
+        for msg in messages.drain(..) {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "system" {
+                removed_any = true;
+                if let Some(content) = msg.get("content") {
+                    let text = extract_message_text(content);
+                    if !text.trim().is_empty() {
+                        sys_parts.push(text.trim().to_string());
+                    }
+                }
+            } else {
+                kept.push(msg);
+            }
+        }
+        if !removed_any {
+            *messages = kept;
+            return false;
+        }
+        let sys_joined = sys_parts.join("\n\n");
+        if !sys_joined.is_empty() {
+            if let Some(first_user) = kept
+                .iter_mut()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(Value::as_object_mut)
+            {
+                let mut content = first_user
+                    .remove("content")
+                    .unwrap_or_else(|| Value::String(String::new()));
+                prepend_text_to_content(&mut content, &sys_joined, "text");
+                first_user.insert("content".into(), content);
+            } else {
+                kept.insert(0, json!({ "role": "user", "content": sys_joined }));
+            }
+        }
+        *messages = kept;
+        return true;
+    }
+
+    if let Some(instr_val) = body.remove("instructions") {
+        let instr = instr_val.as_str().unwrap_or("").trim().to_string();
+        if !instr.is_empty() {
+            if let Some(Value::Array(input)) = body.get_mut("input") {
+                if let Some(first_user) = input
+                    .iter_mut()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                    .and_then(Value::as_object_mut)
+                {
+                    let mut content = first_user
+                        .remove("content")
+                        .unwrap_or_else(|| Value::String(String::new()));
+                    prepend_text_to_content(&mut content, &instr, "input_text");
+                    first_user.insert("content".into(), content);
+                } else {
+                    input.insert(0, json!({ "role": "user", "content": instr }));
+                }
+            }
+        }
+        return true;
+    }
+
+    false
+}
+
+fn apply_compat_fallback(
+    body: &mut Map<String, Value>,
+    status_code: Option<u16>,
+    message: &str,
+    allow_stream_fallback: bool,
+    state: &mut CompatRetryState,
+    warnings: &mut Vec<String>,
+) -> Option<bool> {
+    if !matches!(status_code, Some(400 | 422)) {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+
+    if !state.stripped_effort
+        && (body.contains_key("reasoning_effort") || body.contains_key("reasoning"))
+        && (lower.contains("reason") || lower.contains("effort"))
+    {
+        body.remove("reasoning_effort");
+        body.remove("reasoning");
+        state.stripped_effort = true;
+        warnings.push("网关不支持推理强度，本次已按默认强度发送".to_string());
+        return Some(false);
+    }
+
+    if !state.folded_system
+        && lower.contains("role")
+        && (lower.contains("[user, assistant]")
+            || lower.contains("user, assistant")
+            || lower.contains("system")
+            || lower.contains("not support")
+            || lower.contains("invalid"))
+        && fold_system_into_user(body)
+    {
+        state.folded_system = true;
+        return Some(false);
+    }
+
+    if allow_stream_fallback
+        && !state.switched_to_stream
+        && body.get("stream").and_then(Value::as_bool) == Some(false)
+        && (lower.contains("only support stream")
+            || lower.contains("stream mode")
+            || lower.contains("enable_thinking"))
+    {
+        body.insert("stream".into(), json!(true));
+        state.switched_to_stream = true;
+        return Some(true);
+    }
+
+    if !state.stripped_temperature
+        && body.contains_key("temperature")
+        && lower.contains("temperature")
+    {
+        body.remove("temperature");
+        state.stripped_temperature = true;
+        return Some(false);
+    }
+
+    if !state.adjusted_max_tokens
+        && body.contains_key("max_tokens")
+        && lower.contains("max_tokens")
+    {
+        state.adjusted_max_tokens = true;
+        if let Some(val) = body.remove("max_tokens") {
+            if lower.contains("max_completion_tokens") {
+                body.insert("max_completion_tokens".into(), val);
+            }
+        }
+        return Some(false);
+    }
+
+    None
 }
 
 fn parse_json_response_body(body_text: &str, status: u16) -> Result<String, LlmError> {
@@ -963,6 +1391,211 @@ mod tests {
             .unwrap();
         assert_eq!(streamed, "Hello world");
         assert_eq!(out.text, "Hello world");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qwen_mt_request_uses_translation_options_without_system_role() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed: Value = serde_json::from_str(body_str).unwrap();
+            assert_eq!(parsed["model"], "qwen-mt-flash");
+            assert_eq!(parsed["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(parsed["messages"][0]["role"], "user");
+            assert!(parsed.get("temperature").is_none());
+            assert!(parsed.get("max_tokens").is_none());
+            assert!(parsed.get("reasoning_effort").is_none());
+            assert_eq!(parsed["translation_options"]["source_lang"], "Chinese");
+            assert_eq!(parsed["translation_options"]["target_lang"], "English");
+            assert_eq!(parsed["translation_options"]["terms"][0]["source"], "中文");
+            assert_eq!(parsed["translation_options"]["terms"][0]["target"], "Chinese");
+
+            let resp_body = r#"{"choices":[{"message":{"content":"Chinese"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut profile = LlmProfile::default();
+        profile.base_url = format!("http://{addr}/v1");
+        profile.api_protocol = ApiProtocol::Responses;
+        profile.reasoning_effort = "high".into();
+        let client = LlmClient::new(profile).unwrap();
+        let out = client
+            .translate_qwen_mt(
+                "中文",
+                &QwenMtOptions {
+                    source_lang: "Chinese".into(),
+                    target_lang: "English".into(),
+                    domains: Some("General translation.".into()),
+                    terms: vec![("中文".into(), "Chinese".into())],
+                },
+                Some("qwen-mt-flash"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.text, "Chinese");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qwen_mt_cumulative_sse_deduplicates_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello world\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello world\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut profile = LlmProfile::default();
+        profile.base_url = format!("http://{addr}/v1");
+        let client = LlmClient::new(profile).unwrap();
+        let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let s1 = streamed.clone();
+        let s2 = streamed.clone();
+        let out = client
+            .translate_qwen_mt_stream(
+                "你好世界",
+                &QwenMtOptions {
+                    source_lang: "Chinese".into(),
+                    target_lang: "English".into(),
+                    ..Default::default()
+                },
+                Some("qwen-mt-plus"),
+                move |d| s1.lock().unwrap().push_str(d),
+                move || s2.lock().unwrap().clear(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*streamed.lock().unwrap(), "Hello world");
+        assert_eq!(out.text, "Hello world");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn system_role_error_folds_system_into_user_and_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body_str).unwrap();
+                if attempt == 0 {
+                    assert_eq!(parsed["messages"][0]["role"], "system");
+                    let err_body = r#"{"error":{"message":"Role must be in [user, assistant].","type":"invalid_request_error","code":"invalid_parameter_error"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    assert_eq!(parsed["messages"].as_array().unwrap().len(), 1);
+                    assert_eq!(parsed["messages"][0]["role"], "user");
+                    let content = parsed["messages"][0]["content"].as_str().unwrap();
+                    assert!(content.contains("Translate"));
+                    assert!(content.contains("中文"));
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Chinese\"}}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let mut profile = LlmProfile::default();
+        profile.base_url = format!("http://{addr}/v1");
+        let client = LlmClient::new(profile).unwrap();
+        let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let s1 = streamed.clone();
+        let s2 = streamed.clone();
+        let out = client
+            .chat_stream(
+                &[
+                    json!({ "role": "system", "content": "Translate" }),
+                    json!({ "role": "user", "content": "中文" }),
+                ],
+                None,
+                move |d| s1.lock().unwrap().push_str(d),
+                move || s2.lock().unwrap().clear(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*streamed.lock().unwrap(), "Chinese");
+        assert_eq!(out.text, "Chinese");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_only_model_falls_back_to_stream_in_non_stream_chat() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body_str).unwrap();
+                if attempt == 0 {
+                    assert_eq!(parsed["stream"], false);
+                    let err_body = r#"{"error":{"message":"This model only support stream mode, please enable the stream parameter to access the model."}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    assert_eq!(parsed["stream"], true);
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let mut profile = LlmProfile::default();
+        profile.base_url = format!("http://{addr}/v1");
+        let client = LlmClient::new(profile).unwrap();
+        let out = client
+            .chat(&[json!({ "role": "user", "content": "hi" })], None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(out.text, "ok");
         server.await.unwrap();
     }
 }

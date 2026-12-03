@@ -25,13 +25,16 @@ import { FirstRunWizard } from "./components/FirstRunWizard";
 import { HistoryDrawer } from "./components/HistoryDrawer";
 import { ModelPicker } from "./components/ModelPicker";
 import { QuickPopup } from "./components/QuickPopup";
+import { ResultView } from "./components/ResultView";
 import { ScreenshotOverlay } from "./components/ScreenshotOverlay";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
+import { hasRichFormatting } from "./lib/markdown";
 import { matchesShortcut } from "./lib/shortcuts";
 import { api } from "./lib/tauri";
 import {
   AUTO_SCENE_ID,
   AUTO_SCENE_LABEL,
+  DICTIONARY_SCENE_ID,
   EFFORT_SHORT_LABELS,
   newShortId,
   type AppConfig,
@@ -65,6 +68,7 @@ function MainApp() {
   const [resultText, setResultText] = useState("");
   const [lastResultMode, setLastResultMode] = useState("text");
   const [lastResultModel, setLastResultModel] = useState("");
+  const [showRawResult, setShowRawResult] = useState(false);
   const [pendingImageB64, setPendingImageB64] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [ttsBusySide, setTtsBusySide] = useState<"source" | "result" | null>(null);
@@ -234,6 +238,7 @@ function MainApp() {
     activeReqRef.current = reqId;
     setBusy(true);
     setResultText("");
+    setLastResultMode(config.translation.scene === DICTIONARY_SCENE_ID ? "dict" : "text");
     setStatus("正在翻译…");
     try {
       const out = await api.translateText(
@@ -831,7 +836,7 @@ function MainApp() {
             value={sourceText}
             onChange={(e) => setSourceText(e.target.value)}
             placeholder={`输入要翻译的文本（${config.ui.hotkeys.translate} 翻译），或使用截图 / 粘贴图片…`}
-            className="font-mono-editor min-h-0 flex-1 resize-none bg-transparent p-4 text-[15px] leading-[1.65] text-[var(--md-sys-color-on-surface)] outline-none placeholder:text-[var(--md-sys-color-outline)]"
+            className="min-h-0 flex-1 resize-none bg-transparent px-5 py-4 text-[15px] leading-[1.7] text-[var(--md-sys-color-on-surface)] outline-none placeholder:text-[var(--md-sys-color-outline)]"
           />
         </section>
 
@@ -860,6 +865,20 @@ function MainApp() {
               )}
             </div>
             <div className="flex items-center gap-1.5">
+              {resultText.trim() && (lastResultMode === "dict" || hasRichFormatting(resultText)) && (
+                <button
+                  type="button"
+                  onClick={() => setShowRawResult((v) => !v)}
+                  title={showRawResult ? "切换为排版视图" : "查看原始纯文本"}
+                  className={`m3-state flex h-8 items-center rounded-full px-3 text-xs font-medium ${
+                    showRawResult
+                      ? "bg-[var(--md-sys-color-secondary-container)] text-[var(--md-sys-color-on-secondary-container)]"
+                      : "text-[var(--md-sys-color-on-surface-variant)] hover:bg-[var(--md-sys-color-surface-container-high)]"
+                  }`}
+                >
+                  {showRawResult ? "排版" : "纯文本"}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={!sourceText.trim() || !resultText.trim()}
@@ -913,12 +932,14 @@ function MainApp() {
             </div>
           </div>
 
-          <textarea
-            readOnly
-            value={resultText}
-            placeholder="译文将显示在此处…"
-            className="font-mono-editor min-h-0 flex-1 resize-none bg-transparent p-4 text-[15px] leading-[1.65] text-[var(--md-sys-color-on-surface)] outline-none placeholder:text-[var(--md-sys-color-outline)]"
-          />
+          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+            <ResultView
+              text={resultText}
+              mode={lastResultMode}
+              busy={busy}
+              rawMode={showRawResult}
+            />
+          </div>
         </section>
       </main>
 

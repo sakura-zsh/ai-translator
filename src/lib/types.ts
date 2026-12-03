@@ -7,6 +7,7 @@ export const MODEL_AUTO = "__auto__";
 export const MODEL_VISION = "__vision__";
 export const AUTO_SCENE_ID = "auto";
 export const AUTO_SCENE_LABEL = "自动判断（Jev）";
+export const DICTIONARY_SCENE_ID = "dictionary";
 
 export const REASONING_EFFORTS = ["", "low", "medium", "high", "xhigh", "max"] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
@@ -236,7 +237,7 @@ export function truncateLabel(text: string, maxLen = 30): string {
 }
 
 export function likelyReasoningModel(name: string): boolean {
-  return /reasoner|[-_]r1\b|qwq|o[134](-|$|\b)|thinking|deepseek-r\d/i.test(name);
+  return /reasoner|[-_]r1\b|qwq|qvq|o[134](-|$|\b)|thinking|deepseek-r\d/i.test(name);
 }
 
 export function newShortId(): string {

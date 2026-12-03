@@ -53,15 +53,31 @@ pub fn build_dictionary_prompt(
     } else {
         format!("The source language is {source}.")
     };
+    let reverse_to = if source_lang == "auto" {
+        format!(
+            "the most likely intended language \
+(English if the input is Chinese; Simplified Chinese if the input is English; \
+otherwise a natural counterpart of {target})"
+        )
+    } else {
+        source.to_string()
+    };
 
     let mut base = format!(
         "You are a concise, authoritative bilingual dictionary assistant. \
 {source_clause} Explain the user's word or short phrase in {target}. \
-Format the answer cleanly in plain text with:\n\
-1. Headword & IPA pronunciation (e.g. /.../)\n\
-2. Part(s) of speech & concise definitions\n\
-3. 1-2 natural example sentences with {target} translations\n\
-4. Common collocations or usage notes (if helpful, keep brief).\n\
+If the input is already written in {target}, automatically reverse the direction \
+and explain it in {reverse_to} instead. \
+Format the answer cleanly in Markdown using this structure:\n\
+## <Headword> `/IPA or phonetic/`\n\
+(omit the phonetic part if not applicable)\n\n\
+### <Definitions heading in the explanation language, e.g. 释义 or Definitions>\n\
+- **pos.** concise definitions (one bullet per part of speech, e.g. `- **n.** 汉语；中文`)\n\n\
+### <Examples heading in the explanation language, e.g. 例句 or Examples>\n\
+- Natural example sentence\n\
+  Translation in the explanation language\n\n\
+### <Collocations heading in the explanation language, e.g. 常用搭配 or Collocations> (omit section if not helpful)\n\
+- `collocation` — brief meaning\n\n\
 Output only the final dictionary entry wrapped in <final_translation> and </final_translation> tags. \
 Keep any reasoning outside those tags."
     );
@@ -203,5 +219,15 @@ mod tests {
         assert!(!is_dictionary_query("This is a complete sentence.", "auto", "zh"));
         assert!(!is_dictionary_query("https://example.com", "auto", "zh"));
         assert!(!is_dictionary_query("你好世界", "auto", "en"));
+    }
+
+    #[test]
+    fn dictionary_prompt_uses_markdown_and_reverse_clause() {
+        let p = build_dictionary_prompt("auto", "zh", "", None);
+        assert!(p.contains("Markdown"));
+        assert!(p.contains("## <Headword>"));
+        assert!(p.contains("### <Definitions"));
+        assert!(p.contains("automatically reverse the direction"));
+        assert!(p.contains("<final_translation>"));
     }
 }

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub const MODEL_AUTO: &str = "__auto__";
 pub const MODEL_VISION: &str = "__vision__";
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
 
 pub const REASONING_EFFORTS: &[&str] = &["", "low", "medium", "high", "xhigh", "max"];
 pub const MODEL_OPTIONS_MAX: usize = 500;
@@ -33,10 +34,16 @@ pub fn is_sentinel_model(model: &str) -> bool {
     matches!(model, MODEL_AUTO | MODEL_VISION)
 }
 
+pub fn is_qwen_mt_model(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    bare.starts_with("qwen-mt") && !bare.contains("image")
+}
+
 pub fn likely_reasoning_model(name: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)reasoner|[-_]r1\b|qwq|o[134](-|$|\b)|thinking|deepseek-r\d").unwrap()
+        Regex::new(r"(?i)reasoner|[-_]r1\b|qwq|qvq|o[134](-|$|\b)|thinking|deepseek-r\d").unwrap()
     });
     re.is_match(name)
 }
@@ -497,7 +504,7 @@ impl Default for TranslationConfig {
             supplementary_prompt: String::new(),
             ocr_langs: "eng+chi_sim".to_string(),
             auto_copy_result: false,
-            auto_dictionary: true,
+            auto_dictionary: false,
             scene: "general".to_string(),
             glossary: IndexMap::new(),
             tesseract_path: String::new(),
@@ -955,7 +962,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: CURRENT_CONFIG_VERSION,
             active_profile_id: "default".to_string(),
             profiles: vec![LlmProfile::default_named()],
             translation: TranslationConfig::default(),
@@ -1042,8 +1049,9 @@ impl AppConfig {
             })
             .unwrap_or_default();
 
+        let loaded_version = obj.get("version").and_then(Value::as_u64).unwrap_or(1) as u32;
         let mut cfg = Self {
-            version: obj.get("version").and_then(Value::as_u64).unwrap_or(1) as u32,
+            version: loaded_version.max(CURRENT_CONFIG_VERSION),
             active_profile_id: active,
             profiles,
             translation: obj
@@ -1062,6 +1070,10 @@ impl AppConfig {
                 .unwrap_or("")
                 .to_string(),
         };
+        if loaded_version < 2 {
+            cfg.translation.auto_dictionary = false;
+            cfg.version = CURRENT_CONFIG_VERSION;
+        }
         cfg.sanitize();
         cfg
     }
@@ -1386,5 +1398,36 @@ mod tests {
             "translation": { "quick_reasoning_effort": "INVALID" }
         }));
         assert_eq!(cfg2.translation.quick_reasoning_effort, "");
+    }
+
+    #[test]
+    fn qwen_mt_model_detection() {
+        assert!(is_qwen_mt_model("qwen-mt-flash"));
+        assert!(is_qwen_mt_model("qwen-mt-plus"));
+        assert!(is_qwen_mt_model("qwen-mt-turbo"));
+        assert!(is_qwen_mt_model("qwen-mt-lite"));
+        assert!(is_qwen_mt_model("qwen/qwen-mt-flash-2025-07-01"));
+        assert!(!is_qwen_mt_model("qwen-plus"));
+        assert!(!is_qwen_mt_model("qwen-flash"));
+        assert!(!is_qwen_mt_model("qwen-mt-image"));
+        assert!(!is_qwen_mt_model("qwen3-32b"));
+        assert!(likely_reasoning_model("qvq-max"));
+    }
+
+    #[test]
+    fn v1_config_migrates_auto_dictionary_to_false_and_v2_preserves() {
+        let v1 = AppConfig::from_json_value(&json!({
+            "version": 1,
+            "translation": { "auto_dictionary": true }
+        }));
+        assert_eq!(v1.version, CURRENT_CONFIG_VERSION);
+        assert!(!v1.translation.auto_dictionary);
+
+        let v2 = AppConfig::from_json_value(&json!({
+            "version": 2,
+            "translation": { "auto_dictionary": true }
+        }));
+        assert_eq!(v2.version, 2);
+        assert!(v2.translation.auto_dictionary);
     }
 }

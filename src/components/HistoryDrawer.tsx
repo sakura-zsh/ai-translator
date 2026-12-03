@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Copy, Download, Search, Star, Trash2, Volume2, X } from "lucide-react";
+import { stripMarkdownPreview } from "../lib/markdown";
 import type { FavoriteEntry, HistoryEntry } from "../lib/types";
 
 interface HistoryDrawerProps {
@@ -250,7 +251,7 @@ export function HistoryDrawer({
                     {entry.source_text}
                   </div>
                   <div className="mt-2 line-clamp-3 border-t border-[var(--md-sys-color-outline-variant)]/40 pt-2 text-sm font-medium text-[var(--md-sys-color-on-surface)]">
-                    {entry.result_text}
+                    {stripMarkdownPreview(entry.result_text)}
                   </div>
                 </div>
               );

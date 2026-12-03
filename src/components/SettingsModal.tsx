@@ -952,7 +952,7 @@ export function SettingsModal({
                     translation: { ...prev.translation, auto_dictionary: v },
                   }))
                 }
-                label="单词 / 短语自动切换词典模式（音标、词性、释义、例句）"
+                label="通用模式下，英文单词 / 短语自动切换词典模式（默认关闭，也可直接在顶栏选择「词典模式」）"
               />
 
               <div className="space-y-3 rounded-[20px] border border-[var(--md-sys-color-outline-variant)]/60 bg-[var(--md-sys-color-surface-container)] p-4">
@@ -1795,6 +1795,13 @@ export function SettingsModal({
                       rows={4}
                       disabled={selectedScene.builtin}
                       value={selectedScene.prompt}
+                      placeholder={
+                        selectedScene.id === "dictionary"
+                          ? "内置词典模式：输出音标、词性、释义、例句与常用搭配"
+                          : selectedScene.id === "general"
+                            ? "默认通用翻译，不附加额外风格提示"
+                            : ""
+                      }
                       onChange={(e) =>
                         updateCustomScene(selectedScene.id, { prompt: e.target.value })
                       }

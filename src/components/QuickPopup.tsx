@@ -12,12 +12,14 @@ import {
 } from "lucide-react";
 import { api } from "../lib/tauri";
 import {
+  DICTIONARY_SCENE_ID,
   displayModelLabel,
   newShortId,
   truncateLabel,
   type AppConfig,
   type TranslateStreamEvent,
 } from "../lib/types";
+import { ResultView } from "./ResultView";
 
 function effectiveQuickModel(cfg: AppConfig | null): string {
   if (!cfg) return "";
@@ -53,6 +55,7 @@ export function QuickPopup() {
       activeReqRef.current = reqId;
       setBusy(true);
       setResultText("");
+      setModeLabel(cfg.translation.scene === DICTIONARY_SCENE_ID ? "dict" : "text");
       setStatus("翻译中…");
       try {
         const out = await api.translateText(
@@ -240,7 +243,7 @@ export function QuickPopup() {
               }
             }}
             placeholder="输入或粘贴文本，Enter 翻译…"
-            className="font-mono-editor max-h-[64px] min-h-[34px] flex-1 resize-none rounded-xl border border-[var(--md-sys-color-outline-variant)] bg-[var(--md-sys-color-surface-container-high)] px-2.5 py-1.5 text-[13px] leading-snug outline-none focus:border-[var(--md-sys-color-primary)]"
+            className="max-h-[64px] min-h-[34px] flex-1 resize-none rounded-xl border border-[var(--md-sys-color-outline-variant)] bg-[var(--md-sys-color-surface-container-high)] px-2.5 py-1.5 text-[13px] leading-snug outline-none focus:border-[var(--md-sys-color-primary)]"
           />
           <button
             type="button"
@@ -255,14 +258,8 @@ export function QuickPopup() {
       </div>
 
       {/* Streaming Result */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
-        <div className="selectable font-mono-editor whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--md-sys-color-on-surface)]">
-          {resultText || (
-            <span className="text-[var(--md-sys-color-outline)]">
-              {busy ? "正在生成译文…" : "译文将显示在此处…"}
-            </span>
-          )}
-        </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+        <ResultView text={resultText} mode={modeLabel} busy={busy} compact />
       </div>
 
       {/* Bottom Bar */}

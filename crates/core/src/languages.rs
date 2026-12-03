@@ -72,3 +72,30 @@ pub fn language_name_for_prompt(code: &str) -> &str {
         other => other,
     }
 }
+
+/// Official language names accepted by Alibaba Cloud DashScope `qwen-mt-*` `translation_options`.
+pub fn qwen_mt_language_name(code: &str) -> &str {
+    match code {
+        "auto" => "auto",
+        "zh" => "Chinese",
+        "en" => "English",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "ru" => "Russian",
+        "pt" => "Portuguese",
+        "it" => "Italian",
+        "vi" => "Vietnamese",
+        "th" => "Thai",
+        "ar" => "Arabic",
+        "hi" => "Hindi",
+        "id" => "Indonesian",
+        "tr" => "Turkish",
+        "nl" => "Dutch",
+        "pl" => "Polish",
+        "uk" => "Ukrainian",
+        other => other,
+    }
+}

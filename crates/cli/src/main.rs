@@ -13,7 +13,7 @@ use ai_translator_core::platform::{
     capture_region_wayland, read_clipboard_image_png, read_clipboard_text,
     read_primary_selection_text, send_notification, write_clipboard_text,
 };
-use ai_translator_core::presets::effective_extra_prompt;
+use ai_translator_core::presets::{effective_extra_prompt, DICTIONARY_SCENE_ID};
 use ai_translator_core::translator::Translator;
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -211,13 +211,15 @@ async fn main() -> ExitCode {
                 eprintln!("[text] {} chars", text.chars().count());
             }
             translator
-                .translate_text_with_options(
+                .translate_text_with_mode(
                     &text,
                     source_lang,
                     target_lang,
                     &profile,
+                    &translation.scene,
                     &extra,
                     glossary,
+                    translation.scene == DICTIONARY_SCENE_ID,
                     translation.auto_dictionary,
                 )
                 .await

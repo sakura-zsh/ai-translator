@@ -7,6 +7,7 @@ use crate::config::schema::{CustomScene, TranslationConfig, GLOSSARY_MAX};
 
 pub const AUTO_SCENE_ID: &str = "auto";
 pub const AUTO_SCENE_LABEL: &str = "自动判断（Jev）";
+pub const DICTIONARY_SCENE_ID: &str = "dictionary";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ScenePreset {
@@ -18,6 +19,7 @@ pub struct ScenePreset {
 
 const BUILTIN_SCENES: &[(&str, &str, &str)] = &[
     ("general", "通用", ""),
+    ("dictionary", "词典模式", ""),
     (
         "academic",
         "学术论文",
