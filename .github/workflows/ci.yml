@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/tauri-rewrite]
+    branches: [main]
   pull_request:
 
 jobs:
@@ -24,7 +24,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 11
 
       - uses: actions/setup-node@v4
         with:
@@ -33,7 +33,7 @@ jobs:
 
       - name: Frontend install, typecheck, test, build
         run: |
-          pnpm install --allow-build esbuild
+          pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
           pnpm build
@@ -50,14 +50,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 11
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - name: Build Windows Tauri & CLI
+      - name: Build Windows Tauri app, installer & CLI
         run: |
-          pnpm install --allow-build esbuild
+          pnpm install --frozen-lockfile
           pnpm build
           cargo check --workspace
           cargo build --release -p ai-translator-cli
+          pnpm tauri build --bundles nsis
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-translator-windows-installer
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
