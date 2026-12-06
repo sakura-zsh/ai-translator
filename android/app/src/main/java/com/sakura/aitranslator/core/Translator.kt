@@ -39,6 +39,7 @@ class Translator {
         }
 
         var effSource = sourceLang
+        var effTarget = targetLang
         var effScene = translationCfg.scene
         val notes = ArrayList<String>()
         if (dictMode) notes.add("词典模式")
@@ -55,6 +56,16 @@ class Translator {
                     throw e
                 } catch (_: Exception) {
                     // Graceful fallback to auto-detect
+                }
+            }
+
+            // Dictionary mode: a word detected as already being in the target
+            // language must be explained in the counterpart language, otherwise
+            // the whole entry comes back in the same language as the input.
+            if (dictMode && effSource == effTarget) {
+                Languages.counterpartLanguage(effSource)?.let { counter ->
+                    effTarget = counter
+                    notes.add("反向 ${Languages.displayName(counter)}")
                 }
             }
 
@@ -113,7 +124,7 @@ class Translator {
             }
         } else {
             val systemPrompt = if (dictMode) {
-                Prompts.buildDictionaryPrompt(effSource, targetLang, extra, glossary)
+                Prompts.buildDictionaryPrompt(effSource, effTarget, extra, glossary)
             } else {
                 Prompts.buildSystemPrompt(effSource, targetLang, extra, vision = false, glossary = glossary)
             }

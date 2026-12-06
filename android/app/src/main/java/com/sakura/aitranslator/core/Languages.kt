@@ -34,6 +34,17 @@ object Languages {
     fun displayName(code: String): String =
         SOURCE_LANGUAGES.find { it.code == code }?.label ?: code
 
+    /**
+     * The language a text already written in [code] should most naturally be
+     * rendered into. Used to reverse the direction when a dictionary query turns
+     * out to be already in the target language. `null` = no unambiguous pair.
+     */
+    fun counterpartLanguage(code: String): String? = when (code) {
+        "en" -> "zh"
+        "zh" -> "en"
+        else -> null
+    }
+
     fun languageNameForPrompt(code: String): String = when (code) {
         "auto" -> "the language automatically detected from the text"
         "zh" -> "Simplified Chinese"

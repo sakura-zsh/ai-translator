@@ -41,19 +41,12 @@ object Prompts {
         } else {
             "The source language is $source."
         }
-        val reverseTo = if (sourceLang == "auto") {
-            "the most likely intended language " +
-                "(English if the input is Chinese; Simplified Chinese if the input is English; " +
-                "otherwise a natural counterpart of $target)"
-        } else {
-            source
-        }
+        val swapClause = dictionarySwapClause(sourceLang, targetLang)
 
         val sb = StringBuilder(
             "You are a concise, authoritative bilingual dictionary assistant. " +
                 "$sourceClause Explain the user's word or short phrase in $target. " +
-                "If the input is already written in $target, automatically reverse the direction " +
-                "and explain it in $reverseTo instead. " +
+                swapClause +
                 "Format the answer cleanly in Markdown using this structure:\n" +
                 "## <Headword> `/IPA or phonetic/`\n" +
                 "(omit the phonetic part if not applicable)\n\n" +
@@ -89,7 +82,7 @@ object Prompts {
     ): String {
         val source = Languages.languageNameForPrompt(sourceLang)
         val target = Languages.languageNameForPrompt(targetLang)
-        val swapClause = directionSwapClause(sourceLang, source, target)
+        val swapClause = directionSwapClause(sourceLang, targetLang, source, target)
 
         val sb = StringBuilder(
             if (vision) {
@@ -142,18 +135,45 @@ object Prompts {
         return sb.toString()
     }
 
-    private fun directionSwapClause(sourceLang: String, source: String, target: String): String {
-        val reverseTo = if (sourceLang == "auto") {
-            "the most likely intended language " +
+    private fun directionSwapClause(sourceLang: String, targetLang: String, source: String, target: String): String {
+        val reverseTo = when {
+            sourceLang == "auto" -> "the most likely intended language " +
                 "(English if the text is Chinese; Simplified Chinese if the text is English; " +
                 "otherwise a natural counterpart of $target)"
-        } else {
-            source
+            // Detected source equals the target: reversing "into itself" would be
+            // self-contradictory, so point at the counterpart language instead.
+            sourceLang == targetLang -> Languages.counterpartLanguage(sourceLang)
+                ?.let { Languages.languageNameForPrompt(it) }
+                ?: "a natural counterpart of $target"
+            else -> source
         }
         return "If the input is already written in $target, automatically reverse " +
             "the direction and translate it into $reverseTo instead. " +
             "If the input contains no translatable natural language (only code, " +
             "shell commands, file paths, numbers, or identifiers), return it " +
             "unchanged without commentary."
+    }
+
+    /**
+     * Dictionary mode must never explain a word in the very language it is
+     * written in — otherwise "English → English" yields an all-English entry
+     * instead of a translation. Mirrors [directionSwapClause] for words.
+     */
+    private fun dictionarySwapClause(sourceLang: String, targetLang: String): String {
+        // Nothing to reverse when the declared source differs from the target.
+        if (sourceLang != "auto" && sourceLang != targetLang) return ""
+
+        val target = Languages.languageNameForPrompt(targetLang)
+        val reverseTo = when {
+            sourceLang != "auto" && targetLang == "en" -> "Simplified Chinese"
+            sourceLang != "auto" && targetLang == "zh" -> "English"
+            else -> "the most likely intended language (Simplified Chinese if the word or " +
+                "phrase is English; English if the word or phrase is Chinese; otherwise a " +
+                "natural counterpart of $target)"
+        }
+        return "If the word or phrase is already written in $target, do NOT explain it " +
+            "in $target; reverse the direction instead and write the entire dictionary " +
+            "entry (headword, IPA, parts of speech, definitions, example sentences and " +
+            "their translations, collocations) in $reverseTo. "
     }
 }

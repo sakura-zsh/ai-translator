@@ -52,7 +52,7 @@ class PromptsAndPresetsTest {
         val p = Prompts.buildDictionaryPrompt("auto", "zh", "", null)
         assertTrue(p.contains("Markdown"))
         assertTrue(p.contains("## <Headword>"))
-        assertTrue(p.contains("automatically reverse the direction"))
+        assertTrue(p.contains("do NOT explain it"))
 
         val md = "## chinese `/ˈtʃaɪniːz/`\n\n### 释义\n- **n.** 汉语；中文\n\n### 例句\n- She speaks fluent Chinese.\n  她中文说得很流利。"
         assertTrue(MarkdownParser.hasRichFormatting(md))
@@ -71,5 +71,29 @@ class PromptsAndPresetsTest {
             "auto" to "Chinese",
             Translator.resolveQwenMtLangs("chinese", "auto", "zh"),
         )
+    }
+
+    @Test
+    fun dictionaryPromptReversesWhenInputIsAlreadyTarget() {
+        // auto source + English target: an English word must not be explained in English
+        val autoEn = Prompts.buildDictionaryPrompt("auto", "en", "", null)
+        assertTrue(autoEn.contains("do NOT explain it"))
+        assertTrue(autoEn.contains("Simplified Chinese if the word"))
+
+        // detected source == target (Jev language detection)
+        assertTrue(Prompts.buildDictionaryPrompt("en", "en", "", null).contains("Simplified Chinese"))
+        val zhZh = Prompts.buildDictionaryPrompt("zh", "zh", "", null)
+        assertTrue(zhZh.contains("reverse the direction"))
+        assertTrue(zhZh.contains("English"))
+
+        // genuine cross-language direction keeps the plain "explain in X"
+        assertFalse(Prompts.buildDictionaryPrompt("en", "zh", "", null).contains("do NOT explain it"))
+    }
+
+    @Test
+    fun systemPromptSwapClauseHandlesSameLanguage() {
+        val p = Prompts.buildSystemPrompt("en", "en", "", vision = false, glossary = null)
+        assertTrue(p.contains("Simplified Chinese"))
+        assertFalse(p.contains("translate it into English instead"))
     }
 }
