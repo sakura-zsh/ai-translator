@@ -3,7 +3,7 @@
 use indexmap::IndexMap;
 
 use crate::config::schema::GLOSSARY_MAX;
-use crate::languages::language_name_for_prompt;
+use crate::languages::{counterpart_language, language_name_for_prompt};
 
 /// Heuristic check for short word / phrase dictionary queries (1–3 words, no sentence punctuation).
 pub fn is_dictionary_query(text: &str, source_lang: &str, target_lang: &str) -> bool {
@@ -53,10 +53,12 @@ pub fn build_dictionary_prompt(
     } else {
         format!("The source language is {source}.")
     };
+    let swap_clause = dictionary_swap_clause(source_lang, target_lang);
 
     let mut base = format!(
         "You are a concise, authoritative bilingual dictionary assistant. \
 {source_clause} Explain the user's word or short phrase in {target}. \
+{swap_clause} \
 Format the answer cleanly in plain text with:\n\
 1. Headword & IPA pronunciation (e.g. /.../)\n\
 2. Part(s) of speech & concise definitions\n\
@@ -95,7 +97,7 @@ pub fn build_system_prompt(
 ) -> String {
     let source = language_name_for_prompt(source_lang);
     let target = language_name_for_prompt(target_lang);
-    let swap_clause = direction_swap_clause(source_lang, source, target);
+    let swap_clause = direction_swap_clause(source_lang, target_lang, source, target);
 
     let mut base = if vision {
         let src_part = if source_lang != "auto" {
@@ -160,13 +162,20 @@ Do not add explanations, notes, quotes, or labels."
     base
 }
 
-fn direction_swap_clause(source_lang: &str, source: &str, target: &str) -> String {
+fn direction_swap_clause(source_lang: &str, target_lang: &str, source: &str, target: &str) -> String {
     let reverse_to = if source_lang == "auto" {
         format!(
             "the most likely intended language \
 (English if the text is Chinese; Simplified Chinese if the text is English; \
 otherwise a natural counterpart of {target})"
         )
+    } else if source_lang == target_lang {
+        // Detected source equals the target: reversing "into itself" would be
+        // self-contradictory, so point at the counterpart language instead.
+        match counterpart_language(source_lang) {
+            Some(code) => language_name_for_prompt(code).to_string(),
+            None => format!("a natural counterpart of {target}"),
+        }
     } else {
         source.to_string()
     };
@@ -176,6 +185,34 @@ the direction and translate it into {reverse_to} instead. \
 If the input contains no translatable natural language (only code, \
 shell commands, file paths, numbers, or identifiers), return it \
 unchanged without commentary."
+    )
+}
+
+/// Dictionary mode must never explain a word in the very language it is
+/// written in — otherwise "English → English" yields an all-English entry
+/// instead of a translation. Mirrors [`direction_swap_clause`] for words.
+fn dictionary_swap_clause(source_lang: &str, target_lang: &str) -> String {
+    // Nothing to reverse when the declared source differs from the target.
+    if source_lang != "auto" && source_lang != target_lang {
+        return String::new();
+    }
+
+    let target = language_name_for_prompt(target_lang);
+    let reverse_to = match target_lang {
+        "en" if source_lang != "auto" => "Simplified Chinese".to_string(),
+        "zh" if source_lang != "auto" => "English".to_string(),
+        _ => format!(
+            "the most likely intended language (Simplified Chinese if the word or \
+phrase is English; English if the word or phrase is Chinese; otherwise a \
+natural counterpart of {target})"
+        ),
+    };
+
+    format!(
+        "If the word or phrase is already written in {target}, do NOT explain it \
+in {target}; reverse the direction instead and write the entire dictionary \
+entry (headword, IPA, parts of speech, definitions, example sentences and \
+their translations, collocations) in {reverse_to}."
     )
 }
 
@@ -203,5 +240,32 @@ mod tests {
         assert!(!is_dictionary_query("This is a complete sentence.", "auto", "zh"));
         assert!(!is_dictionary_query("https://example.com", "auto", "zh"));
         assert!(!is_dictionary_query("你好世界", "auto", "en"));
+    }
+
+    #[test]
+    fn dictionary_prompt_reverses_when_input_is_already_target() {
+        // auto source + English target: an English word must not be explained in English
+        let p = build_dictionary_prompt("auto", "en", "", None);
+        assert!(p.contains("do NOT explain it"));
+        assert!(p.contains("Simplified Chinese if the word"));
+
+        // detected source == target (Jev language detection)
+        let p = build_dictionary_prompt("en", "en", "", None);
+        assert!(p.contains("Simplified Chinese"));
+
+        let p = build_dictionary_prompt("zh", "zh", "", None);
+        assert!(p.contains("reverse the direction"));
+        assert!(p.contains("English"));
+
+        // genuine cross-language direction keeps the plain "explain in X"
+        let p = build_dictionary_prompt("en", "zh", "", None);
+        assert!(!p.contains("do NOT explain it"));
+    }
+
+    #[test]
+    fn system_prompt_swap_clause_handles_same_language() {
+        let p = build_system_prompt("en", "en", "", false, None);
+        assert!(p.contains("Simplified Chinese"));
+        assert!(!p.contains("translate it into English instead"));
     }
 }

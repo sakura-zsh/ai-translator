@@ -47,6 +47,17 @@ pub fn display_name(code: &str) -> &str {
         .unwrap_or(code)
 }
 
+/// The language a text already written in `code` should most naturally be
+/// rendered into. Used to reverse the direction when a dictionary query turns
+/// out to be in the target language already. `None` = no unambiguous pair.
+pub fn counterpart_language(code: &str) -> Option<&'static str> {
+    match code {
+        "en" => Some("zh"),
+        "zh" => Some("en"),
+        _ => None,
+    }
+}
+
 pub fn language_name_for_prompt(code: &str) -> &str {
     match code {
         "auto" => "the language automatically detected from the text",

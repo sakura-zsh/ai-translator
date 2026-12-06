@@ -11,7 +11,7 @@ use crate::config::schema::{
 };
 use crate::imaging::{downscale_for_vision, VISION_JPEG_QUALITY, VISION_MAX_DIM};
 use crate::jev_client::JevClient;
-use crate::languages::{display_name, target_languages};
+use crate::languages::{counterpart_language, display_name, target_languages};
 use crate::llm_client::{LlmClient, LlmError};
 use crate::ocr::{OcrError, OcrService};
 use crate::presets::{all_scene_presets, combine_extra_prompt, get_scene, AUTO_SCENE_ID};
@@ -235,6 +235,7 @@ impl Translator {
         };
 
         let mut eff_source = source_lang.to_string();
+        let mut eff_target = target_lang.to_string();
         let mut eff_scene = translation_cfg.scene.clone();
         let mut notes = Vec::new();
         if dict_mode {
@@ -252,6 +253,16 @@ impl Translator {
                     }
                     Ok(None) => {}
                     Err(e) => warn!("jev language detection failed: {e}"),
+                }
+            }
+
+            // Dictionary mode: a word detected as already being in the target
+            // language must be explained in the counterpart language, otherwise
+            // the whole entry comes back in the same language as the input.
+            if dict_mode && eff_source == eff_target {
+                if let Some(counter) = counterpart_language(&eff_source) {
+                    eff_target = counter.to_string();
+                    notes.push(format!("反向 {}", display_name(&eff_target)));
                 }
             }
 
@@ -285,7 +296,7 @@ impl Translator {
         };
 
         let system = if dict_mode {
-            build_dictionary_prompt(&eff_source, target_lang, &extra, glossary)
+            build_dictionary_prompt(&eff_source, &eff_target, &extra, glossary)
         } else {
             build_system_prompt(&eff_source, target_lang, &extra, false, glossary)
         };
